@@ -1,0 +1,366 @@
+"""Tests for management APIs and disruption-analysis persistence."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, select
+
+from backend.app.main import app
+from backend.app.models import DisruptionAnalysisRecord, Inventory, Order, Supplier
+
+client = TestClient(app)
+
+
+def test_database_initialization_preserves_legacy_sqlite_records():
+    from backend.app.database.config import init_db
+
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                """
+                CREATE TABLE suppliers (
+                    id INTEGER PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    location VARCHAR,
+                    reliability_score INTEGER,
+                    capacity INTEGER,
+                    unit_price FLOAT,
+                    lead_time INTEGER,
+                    availability_status VARCHAR
+                )
+                """
+            )
+            connection.exec_driver_sql(
+                """
+                CREATE TABLE orders (
+                    id INTEGER PRIMARY KEY,
+                    product_name VARCHAR NOT NULL,
+                    quantity INTEGER NOT NULL,
+                    destination VARCHAR,
+                    priority VARCHAR,
+                    due_date DATETIME,
+                    status VARCHAR
+                )
+                """
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO suppliers (id, name) VALUES (41, 'Existing Supplier')"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO orders (id, product_name, quantity, status) "
+                "VALUES (81, 'Existing Product', 7, 'pending')"
+            )
+
+        init_db(engine)
+
+        with engine.connect() as connection:
+            supplier = connection.execute(
+                select(Supplier.id, Supplier.name, Supplier.supplier_code)
+            ).one()
+            order = connection.execute(
+                select(Order.id, Order.product_name, Order.supplier_id)
+            ).one()
+        assert (supplier.id, supplier.name, supplier.supplier_code) == (
+            41,
+            "Existing Supplier",
+            None,
+        )
+        assert (order.id, order.product_name, order.supplier_id) == (
+            81,
+            "Existing Product",
+            None,
+        )
+        assert inspect(engine).has_table("disruption_analysis_records")
+    finally:
+        engine.dispose()
+
+
+def test_supplier_crud_and_delete_preserves_order(db_session):
+    created = client.post(
+        "/api/v1/suppliers",
+        json={
+            "supplier_code": "SUP-API-CRUD",
+            "name": "API CRUD Supplier",
+            "capacity": 120,
+        },
+    )
+    assert created.status_code == 201
+    supplier_id = created.json()["id"]
+
+    order = client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Supplier Delete Preservation Check",
+            "quantity": 1,
+            "supplier_id": supplier_id,
+        },
+    )
+    assert order.status_code == 201
+    order_id = order.json()["id"]
+
+    details = client.get(f"/api/v1/suppliers/{supplier_id}")
+    assert details.status_code == 200
+    assert details.json()["name"] == "API CRUD Supplier"
+    listed = client.get("/api/v1/suppliers")
+    assert listed.status_code == 200
+    assert any(item["id"] == supplier_id for item in listed.json()["suppliers"])
+
+    updated = client.patch(
+        f"/api/v1/suppliers/{supplier_id}",
+        json={"availability_status": "inactive"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["availability_status"] == "inactive"
+
+    deleted = client.delete(f"/api/v1/suppliers/{supplier_id}")
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True}
+    assert client.get(f"/api/v1/suppliers/{supplier_id}").status_code == 404
+
+    db_session.expire_all()
+    preserved_order = db_session.query(Order).filter(Order.id == order_id).one()
+    assert preserved_order.supplier_id is None
+    db_session.delete(preserved_order)
+    db_session.commit()
+
+
+def test_supplier_validation_conflicts_and_missing_records():
+    assert client.post(
+        "/api/v1/suppliers",
+        json={"name": "", "reliability_score": 101},
+    ).status_code == 422
+
+    created = client.post(
+        "/api/v1/suppliers",
+        json={
+            "supplier_code": "SUP-API-VALIDATION",
+            "name": "Validation Supplier",
+        },
+    )
+    assert created.status_code == 201
+    supplier_id = created.json()["id"]
+    try:
+        duplicate = client.post(
+            "/api/v1/suppliers",
+            json={
+                "supplier_code": "SUP-API-VALIDATION",
+                "name": "Duplicate Supplier",
+            },
+        )
+        assert duplicate.status_code == 409
+        assert client.patch(
+            f"/api/v1/suppliers/{supplier_id}",
+            json={"supplier_code": "SUP-001"},
+        ).status_code == 409
+        assert client.patch(
+            f"/api/v1/suppliers/{supplier_id}",
+            json={"name": None},
+        ).status_code == 422
+        assert client.patch(
+            f"/api/v1/suppliers/{supplier_id}",
+            json={"reliability_score": 101},
+        ).status_code == 422
+        assert client.patch("/api/v1/suppliers/999999999", json={}).status_code == 404
+        assert client.delete("/api/v1/suppliers/999999999").status_code == 404
+    finally:
+        client.delete(f"/api/v1/suppliers/{supplier_id}")
+
+
+def test_inventory_create_update_listing_and_low_stock(db_session):
+    assert client.post(
+        "/api/v1/inventory",
+        json={"product_name": "Invalid Quantity", "available_quantity": -1},
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/inventory",
+        json={"available_quantity": 1},
+    ).status_code == 422
+    assert client.patch(
+        "/api/v1/inventory/999999999",
+        json={"available_quantity": 1},
+    ).status_code == 404
+
+    created = client.post(
+        "/api/v1/inventory",
+        json={
+            "product_name": "API Low Stock Item",
+            "available_quantity": 3,
+            "reorder_threshold": 5,
+        },
+    )
+    assert created.status_code == 201
+    item_id = created.json()["id"]
+    try:
+        listed = client.get("/api/v1/inventory")
+        assert listed.status_code == 200
+        assert any(
+            item["id"] == item_id for item in listed.json()["inventory"]
+        )
+        low_stock = client.get("/api/v1/inventory/low-stock")
+        assert low_stock.status_code == 200
+        assert any(item["id"] == item_id for item in low_stock.json()["inventory"])
+
+        updated = client.patch(
+            f"/api/v1/inventory/{item_id}",
+            json={"available_quantity": 5},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["available_quantity"] == 5
+        assert all(
+            item["id"] != item_id
+            for item in client.get(
+                "/api/v1/inventory/low-stock"
+            ).json()["inventory"]
+        )
+
+        assert client.patch(
+            f"/api/v1/inventory/{item_id}",
+            json={"available_quantity": None},
+        ).status_code == 422
+    finally:
+        db_session.query(Inventory).filter(Inventory.id == item_id).delete()
+        db_session.commit()
+
+
+def test_order_create_status_update_and_validation(db_session):
+    assert client.post(
+        "/api/v1/orders",
+        json={"product_name": "Invalid Order", "quantity": 0},
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Invalid Supplier Choice",
+            "quantity": 1,
+            "supplier_id": 1,
+            "supplier_code": "SUP-001",
+        },
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Unknown Supplier",
+            "quantity": 1,
+            "supplier_id": 999999999,
+        },
+    ).status_code == 404
+    assert client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Unknown Supplier Code",
+            "quantity": 1,
+            "supplier_code": "SUP-UNKNOWN",
+        },
+    ).status_code == 404
+    assert client.patch(
+        "/api/v1/orders/999999999",
+        json={"status": "processing"},
+    ).status_code == 404
+
+    created = client.post(
+        "/api/v1/orders",
+        json={"product_name": "API Order Item", "quantity": 12},
+    )
+    assert created.status_code == 201
+    order_id = created.json()["id"]
+    try:
+        assert created.json()["status"] == "pending"
+        listed = client.get("/api/v1/orders")
+        assert listed.status_code == 200
+        assert any(item["id"] == order_id for item in listed.json()["orders"])
+        assert client.patch(
+            f"/api/v1/orders/{order_id}",
+            json={"status": "not-a-status"},
+        ).status_code == 422
+
+        updated = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "processing"},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["status"] == "processing"
+        updated = client.patch(
+            f"/api/v1/orders/{order_id}",
+            json={"status": "shipped"},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["status"] == "shipped"
+    finally:
+        db_session.query(Order).filter(Order.id == order_id).delete()
+        db_session.commit()
+
+
+def test_disruption_analysis_is_non_destructive_and_saved(db_session):
+    suppliers_before = [
+        (row.id, row.availability_status, row.capacity)
+        for row in db_session.query(Supplier).order_by(Supplier.id)
+    ]
+    inventory_before = [
+        (row.id, row.available_quantity, row.reorder_threshold)
+        for row in db_session.query(Inventory).order_by(Inventory.id)
+    ]
+    orders_before = [
+        (row.id, row.quantity, row.status, row.supplier_id)
+        for row in db_session.query(Order).order_by(Order.id)
+    ]
+    history_before = db_session.query(DisruptionAnalysisRecord).count()
+
+    response = client.post(
+        "/api/v1/disruptions/analyze",
+        json={"supplier_id": "SUP-002"},
+    )
+    assert response.status_code == 200
+
+    db_session.expire_all()
+    assert suppliers_before == [
+        (row.id, row.availability_status, row.capacity)
+        for row in db_session.query(Supplier).order_by(Supplier.id)
+    ]
+    assert inventory_before == [
+        (row.id, row.available_quantity, row.reorder_threshold)
+        for row in db_session.query(Inventory).order_by(Inventory.id)
+    ]
+    assert orders_before == [
+        (row.id, row.quantity, row.status, row.supplier_id)
+        for row in db_session.query(Order).order_by(Order.id)
+    ]
+    assert (
+        db_session.query(DisruptionAnalysisRecord).count()
+        == history_before + 1
+    )
+
+    history = client.get("/api/v1/disruptions/history")
+    assert history.status_code == 200
+    saved = next(
+        entry
+        for entry in history.json()
+        if entry["analysis"]["analysis_timestamp"]
+        == response.json()["analysis_timestamp"]
+    )
+    assert saved["supplier_code"] == "SUP-002"
+    detail = client.get(f"/api/v1/disruptions/history/{saved['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["analysis"]["disrupted_supplier"]["supplier_code"] == (
+        "SUP-002"
+    )
+
+    limited = client.get("/api/v1/disruptions/history?limit=1")
+    assert limited.status_code == 200
+    assert len(limited.json()) == 1
+    assert client.get("/api/v1/disruptions/history?limit=0").status_code == 422
+    assert client.get("/api/v1/disruptions/history?limit=501").status_code == 422
+    assert client.get(
+        "/api/v1/disruptions/history/999999999"
+    ).status_code == 404
+
+
+def test_unknown_disruption_does_not_create_history(db_session):
+    history_before = db_session.query(DisruptionAnalysisRecord).count()
+    response = client.post(
+        "/api/v1/disruptions/analyze",
+        json={"supplier_id": "SUP-UNKNOWN"},
+    )
+    assert response.status_code == 404
+    db_session.expire_all()
+    assert db_session.query(DisruptionAnalysisRecord).count() == history_before

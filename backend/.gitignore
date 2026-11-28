@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cov]
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.env
+
+# Project specific
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+*.egg-info/
