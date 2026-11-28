@@ -84,6 +84,8 @@ low stock).
 
 Orders require a non-empty `product_name` and positive `quantity`. They may
 optionally specify an existing `supplier_id` or `supplier_code` (not both).
+Order creation accepts `urgent`, `high`, `normal`, or `low` priority and
+defaults to `normal`.
 The lifecycle status can be `pending`, `processing`, `shipped`, `delivered`,
 or `cancelled`; status updates accept `{"status": "..."}`.
 Allowed transitions are `pending` to `processing` or `cancelled`,
@@ -347,6 +349,19 @@ every allocation has a known price. `cost_estimate_complete` reports whether
 that total is complete. Plan status is one of `no_action_required`,
 `fully_covered_by_inventory`, `fully_covered`, `partially_covered`, or
 `no_solution`.
+
+Each recovery plan also includes `order_allocations`, a per-order breakdown of
+requested quantity, inventory coverage, alternative-supplier quantities, and
+unresolved quantity. Inventory is assigned before alternative capacity.
+Allocations are ordered by urgent, high, normal, then low priority; known due
+dates sort earliest first within a priority, missing dates follow known dates,
+and order ID breaks remaining ties. The existing product-level `allocations`
+and `uncovered_shortages` remain available and aggregate these order details.
+Nonpositive quantities found in legacy order records are treated as zero for
+recovery allocation and reported in `risks_and_warnings`; `affected_orders`
+continues to show the stored quantity.
+Lead time is reported as supplier data only; this version does not assess
+whether an alternative can meet an order's due date.
 
 ### Data model additions
 

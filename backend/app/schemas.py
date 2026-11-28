@@ -67,7 +67,7 @@ class OrderCreate(BaseModel):
     product_name: str = Field(..., min_length=1)
     quantity: int = Field(..., gt=0)
     destination: Optional[str] = None
-    priority: Literal["normal", "high", "urgent"] = "normal"
+    priority: Literal["urgent", "high", "normal", "low"] = "normal"
     due_date: Optional[datetime] = None
     status: Literal[
         "pending", "processing", "shipped", "delivered", "cancelled"
@@ -197,6 +197,32 @@ class RecoveryAllocation(BaseModel):
     estimated_cost: Optional[float] = None
 
 
+class OrderSupplierAllocation(BaseModel):
+    """Alternative-supplier quantity assigned to one affected order."""
+
+    supplier_id: int
+    supplier_code: Optional[str] = None
+    supplier_name: str
+    quantity: int
+    unit_price: Optional[float] = None
+    lead_time: Optional[int] = None
+
+
+class OrderRecoveryBreakdown(BaseModel):
+    """Inventory, supplier, and unresolved quantities for one order."""
+
+    order_id: int
+    product_name: str
+    priority: Optional[str] = None
+    due_date: Optional[datetime] = None
+    quantity: int
+    inventory_covered_quantity: int
+    alternative_allocations: List[OrderSupplierAllocation] = Field(
+        default_factory=list
+    )
+    unresolved_quantity: int
+
+
 class UncoveredShortage(BaseModel):
     """A shortage that no alternative supplier can cover."""
 
@@ -217,6 +243,9 @@ class RecoveryPlan(BaseModel):
     ]
     summary: str
     allocations: List[RecoveryAllocation]
+    order_allocations: List[OrderRecoveryBreakdown] = Field(
+        default_factory=list
+    )
     total_estimated_cost: Optional[float]
     cost_estimate_complete: Optional[bool] = None
     uncovered_shortages: List[UncoveredShortage]

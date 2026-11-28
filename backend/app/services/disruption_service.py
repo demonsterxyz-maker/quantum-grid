@@ -23,6 +23,8 @@ from ..schemas import (
     RankedAlternative,
     RecoveryAllocation,
     RecoveryPlan,
+    OrderRecoveryBreakdown,
+    OrderSupplierAllocation,
     ScoreBreakdown,
     SupplierSummary,
     UncoveredShortage,
@@ -30,6 +32,7 @@ from ..schemas import (
 
 # Orders in these states no longer need recovery sourcing.
 EXCLUDED_ORDER_STATUSES = ("delivered", "cancelled")
+ORDER_PRIORITY_ORDER = {"urgent": 0, "high": 1, "normal": 2, "low": 3}
 
 # Weights sum to 1.0. Each component is normalised to the range 0..1.
 SCORING_WEIGHTS = {
@@ -67,7 +70,7 @@ class DisruptionAnalysisService:
         coverage = self._build_inventory_coverage(affected_products)
         rankings = self._build_rankings(supplier.id, coverage)
         alternatives = self._build_alternative_suppliers(coverage, rankings)
-        plan = self._build_recovery_plan(coverage, rankings)
+        plan = self._build_recovery_plan(coverage, rankings, orders)
         warnings = self._build_warnings(supplier, orders, coverage, rankings)
 
         return DisruptionAnalysisResponse(
@@ -153,8 +156,9 @@ class DisruptionAnalysisService:
         demand: Dict[str, int] = {}
         counts: Dict[str, int] = {}
         for order in orders:
+            quantity = self._recovery_quantity(order)
             demand[order.product_name] = (
-                demand.get(order.product_name, 0) + order.quantity
+                demand.get(order.product_name, 0) + quantity
             )
             counts[order.product_name] = counts.get(order.product_name, 0) + 1
 
@@ -166,6 +170,11 @@ class DisruptionAnalysisService:
             )
             for product_name in sorted(demand)
         ]
+
+    @staticmethod
+    def _recovery_quantity(order: Order) -> int:
+        """Treat invalid nonpositive legacy quantities as zero demand."""
+        return max(0, order.quantity or 0)
 
     def _build_inventory_coverage(
         self, affected_products: List[AffectedProduct]
@@ -179,14 +188,15 @@ class DisruptionAnalysisService:
                 .all()
             )
             available = sum(max(0, row.available_quantity or 0) for row in rows)
-            covered = min(product.demand_quantity, available)
+            demand_quantity = max(0, product.demand_quantity)
+            covered = min(demand_quantity, available)
             coverage.append(
                 InventoryCoverage(
                     product_name=product.product_name,
-                    demand_quantity=product.demand_quantity,
+                    demand_quantity=demand_quantity,
                     available_quantity=available,
                     covered_quantity=covered,
-                    shortage_quantity=product.demand_quantity - covered,
+                    shortage_quantity=demand_quantity - covered,
                 )
             )
         return coverage
@@ -526,13 +536,15 @@ class DisruptionAnalysisService:
         self,
         coverage: List[InventoryCoverage],
         rankings: List[ProductRanking],
+        orders: List[Order],
     ) -> RecoveryPlan:
-        """Greedily allocate shortages to ranked alternatives."""
+        """Allocate shared stock and supplier capacity to individual orders."""
         if not coverage:
             return RecoveryPlan(
                 status="no_action_required",
                 summary="No open customer orders depend on this supplier.",
                 allocations=[],
+                order_allocations=[],
                 total_estimated_cost=0.0,
                 cost_estimate_complete=True,
                 uncovered_shortages=[],
@@ -542,21 +554,14 @@ class DisruptionAnalysisService:
         active_shortages = [
             item for item in coverage if item.shortage_quantity > 0
         ]
-        if not active_shortages:
-            return RecoveryPlan(
-                status="fully_covered_by_inventory",
-                summary="Available inventory covers all affected demand.",
-                allocations=[],
-                total_estimated_cost=0.0,
-                cost_estimate_complete=True,
-                uncovered_shortages=[],
-                actions=[
-                    "Reserve the required inventory for the affected orders."
-                ],
-            )
-
         rankings_by_product = {
             ranking.product_name: ranking for ranking in rankings
+        }
+        remaining_inventory = {
+            item.product_name: item.covered_quantity for item in coverage
+        }
+        remaining_shortage = {
+            item.product_name: item.shortage_quantity for item in coverage
         }
         remaining_capacity: Dict[int, int] = {}
         for ranking in rankings:
@@ -565,22 +570,87 @@ class DisruptionAnalysisService:
                     candidate.supplier_id, candidate.capacity
                 )
 
-        allocations: List[RecoveryAllocation] = []
-        uncovered: List[UncoveredShortage] = []
+        order_allocations: List[OrderRecoveryBreakdown] = []
+        allocated_by_supplier_product: Dict[Tuple[str, int], int] = {}
+        unresolved_by_product: Dict[str, int] = {}
 
-        for item in sorted(active_shortages, key=lambda entry: entry.product_name):
-            remaining = item.shortage_quantity
-            ranking = rankings_by_product.get(item.product_name)
+        for order in sorted(orders, key=self._order_allocation_sort_key):
+            stock = remaining_inventory.get(order.product_name, 0)
+            order_quantity = self._recovery_quantity(order)
+            inventory_quantity = min(order_quantity, stock)
+            remaining_inventory[order.product_name] = stock - inventory_quantity
+            order_remaining = order_quantity - inventory_quantity
+            alternative_allocations: List[OrderSupplierAllocation] = []
+            ranking = rankings_by_product.get(order.product_name)
             candidates = ranking.candidates if ranking is not None else []
 
             for candidate in candidates:
-                available = remaining_capacity.get(candidate.supplier_id, 0)
-                if remaining <= 0:
+                supplier_capacity = remaining_capacity.get(
+                    candidate.supplier_id, 0
+                )
+                product_shortage = remaining_shortage.get(
+                    order.product_name, 0
+                )
+                if order_remaining <= 0:
                     break
-                if available <= 0:
+                if supplier_capacity <= 0 or product_shortage <= 0:
                     continue
 
-                quantity = min(remaining, available)
+                quantity = min(
+                    order_remaining,
+                    supplier_capacity,
+                    product_shortage,
+                )
+                if quantity <= 0:
+                    continue
+                alternative_allocations.append(
+                    OrderSupplierAllocation(
+                        supplier_id=candidate.supplier_id,
+                        supplier_code=candidate.supplier_code,
+                        supplier_name=candidate.name,
+                        quantity=quantity,
+                        unit_price=candidate.unit_price,
+                        lead_time=candidate.lead_time,
+                    )
+                )
+                remaining_capacity[candidate.supplier_id] = (
+                    supplier_capacity - quantity
+                )
+                remaining_shortage[order.product_name] = (
+                    product_shortage - quantity
+                )
+                allocated_key = (order.product_name, candidate.supplier_id)
+                allocated_by_supplier_product[allocated_key] = (
+                    allocated_by_supplier_product.get(allocated_key, 0)
+                    + quantity
+                )
+                order_remaining -= quantity
+
+            unresolved_by_product[order.product_name] = (
+                unresolved_by_product.get(order.product_name, 0)
+                + order_remaining
+            )
+            order_allocations.append(
+                OrderRecoveryBreakdown(
+                    order_id=order.id,
+                    product_name=order.product_name,
+                    priority=order.priority,
+                    due_date=order.due_date,
+                    quantity=order_quantity,
+                    inventory_covered_quantity=inventory_quantity,
+                    alternative_allocations=alternative_allocations,
+                    unresolved_quantity=order_remaining,
+                )
+            )
+
+        allocations: List[RecoveryAllocation] = []
+        for ranking in rankings:
+            for candidate in ranking.candidates:
+                quantity = allocated_by_supplier_product.get(
+                    (ranking.product_name, candidate.supplier_id), 0
+                )
+                if quantity <= 0:
+                    continue
                 estimated_cost = (
                     round(quantity * candidate.unit_price, 2)
                     if candidate.unit_price is not None
@@ -588,7 +658,7 @@ class DisruptionAnalysisService:
                 )
                 allocations.append(
                     RecoveryAllocation(
-                        product_name=item.product_name,
+                        product_name=ranking.product_name,
                         supplier_id=candidate.supplier_id,
                         supplier_code=candidate.supplier_code,
                         supplier_name=candidate.name,
@@ -598,10 +668,13 @@ class DisruptionAnalysisService:
                         estimated_cost=estimated_cost,
                     )
                 )
-                remaining_capacity[candidate.supplier_id] = available - quantity
-                remaining -= quantity
 
-            if remaining > 0:
+        uncovered: List[UncoveredShortage] = []
+        for item in active_shortages:
+            quantity = unresolved_by_product.get(item.product_name, 0)
+            if quantity > 0:
+                ranking = rankings_by_product.get(item.product_name)
+                candidates = ranking.candidates if ranking is not None else []
                 reason = (
                     "No compatible alternative supplier available."
                     if not candidates
@@ -610,7 +683,7 @@ class DisruptionAnalysisService:
                 uncovered.append(
                     UncoveredShortage(
                         product_name=item.product_name,
-                        quantity=remaining,
+                        quantity=quantity,
                         reason=reason,
                     )
                 )
@@ -635,6 +708,34 @@ class DisruptionAnalysisService:
             if cost_estimate_complete
             else None
         )
+
+        if not active_shortages and not any(
+            self._recovery_quantity(order) > 0 for order in orders
+        ):
+            return RecoveryPlan(
+                status="no_action_required",
+                summary="No positive-quantity affected orders require recovery.",
+                allocations=[],
+                order_allocations=order_allocations,
+                total_estimated_cost=0.0,
+                cost_estimate_complete=True,
+                uncovered_shortages=[],
+                actions=["No recovery action is required."],
+            )
+
+        if not active_shortages:
+            return RecoveryPlan(
+                status="fully_covered_by_inventory",
+                summary="Available inventory covers all affected demand.",
+                allocations=[],
+                order_allocations=order_allocations,
+                total_estimated_cost=0.0,
+                cost_estimate_complete=True,
+                uncovered_shortages=[],
+                actions=[
+                    "Reserve the required inventory for the affected orders."
+                ],
+            )
 
         if not uncovered:
             status = "fully_covered"
@@ -691,11 +792,36 @@ class DisruptionAnalysisService:
             status=status,
             summary=summary,
             allocations=allocations,
+            order_allocations=order_allocations,
             total_estimated_cost=total_cost,
             cost_estimate_complete=cost_estimate_complete,
             uncovered_shortages=uncovered,
             actions=actions,
         )
+
+    @staticmethod
+    def _order_allocation_sort_key(
+        order: Order,
+    ) -> Tuple[int, int, datetime, int]:
+        """Prioritize urgent/high orders, then known due dates and order IDs."""
+        priority = (order.priority or "normal").strip().lower()
+        priority_rank = ORDER_PRIORITY_ORDER.get(
+            priority, len(ORDER_PRIORITY_ORDER)
+        )
+        due_date = order.due_date
+        if due_date is None:
+            return (
+                priority_rank,
+                1,
+                datetime.max.replace(tzinfo=timezone.utc),
+                order.id,
+            )
+        normalized_due_date = (
+            due_date.replace(tzinfo=timezone.utc)
+            if due_date.tzinfo is None
+            else due_date.astimezone(timezone.utc)
+        )
+        return (priority_rank, 0, normalized_due_date, order.id)
 
     # ------------------------------------------------------------------
     # Risks and warnings
@@ -720,6 +846,21 @@ class DisruptionAnalysisService:
             warnings.append(
                 "No open customer orders depend on this supplier; the analysis "
                 "is informational only."
+            )
+
+        invalid_quantity_orders = [
+            order for order in orders if self._recovery_quantity(order) == 0
+        ]
+        if invalid_quantity_orders:
+            invalid_order_details = ", ".join(
+                f"{order.id} ({order.quantity})"
+                for order in sorted(
+                    invalid_quantity_orders, key=lambda item: item.id
+                )
+            )
+            warnings.append(
+                "Nonpositive order quantities were treated as zero for recovery "
+                f"analysis: {invalid_order_details}."
             )
 
         high_priority = [

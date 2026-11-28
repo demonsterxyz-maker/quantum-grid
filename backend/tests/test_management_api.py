@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, select, text
@@ -388,6 +390,7 @@ def test_order_create_status_update_and_validation(db_session):
     order_id = created.json()["id"]
     try:
         assert created.json()["status"] == "pending"
+        assert created.json()["priority"] == "normal"
         retrieved = client.get(f"/api/v1/orders/{order_id}")
         assert retrieved.status_code == 200
         assert retrieved.json()["id"] == order_id
@@ -430,6 +433,37 @@ def test_order_create_status_update_and_validation(db_session):
     finally:
         db_session.query(Order).filter(Order.id == order_id).delete()
         db_session.commit()
+
+
+@pytest.mark.parametrize("priority", ["urgent", "high", "normal", "low"])
+def test_order_create_accepts_supported_priorities(db_session, priority):
+    created = client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": f"Priority API Item {priority}",
+            "quantity": 1,
+            "priority": priority,
+        },
+    )
+    assert created.status_code == 201
+    order_id = created.json()["id"]
+    try:
+        assert created.json()["priority"] == priority
+    finally:
+        db_session.query(Order).filter(Order.id == order_id).delete()
+        db_session.commit()
+
+
+def test_order_create_rejects_unsupported_priority():
+    response = client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Invalid Priority API Item",
+            "quantity": 1,
+            "priority": "critical",
+        },
+    )
+    assert response.status_code == 422
 
 
 def test_order_status_allows_cancellation_and_rejects_skipped_states(db_session):
@@ -541,6 +575,45 @@ def test_disruption_analysis_is_non_destructive_and_saved(db_session):
     assert client.get(
         "/api/v1/disruptions/history/999999999"
     ).status_code == 404
+
+
+def test_legacy_disruption_history_without_order_allocations(db_session):
+    response = client.post(
+        "/api/v1/disruptions/analyze",
+        json={"supplier_id": "SUP-002"},
+    )
+    assert response.status_code == 200
+    saved = next(
+        entry
+        for entry in client.get("/api/v1/disruptions/history").json()
+        if entry["analysis"]["analysis_timestamp"]
+        == response.json()["analysis_timestamp"]
+    )
+    record_id = saved["id"]
+    record = (
+        db_session.query(DisruptionAnalysisRecord)
+        .filter(DisruptionAnalysisRecord.id == record_id)
+        .one()
+    )
+    legacy_snapshot = json.loads(record.analysis_json)
+    legacy_snapshot["recommended_recovery_plan"].pop("order_allocations")
+    record.analysis_json = json.dumps(legacy_snapshot)
+    db_session.commit()
+
+    try:
+        detail = client.get(f"/api/v1/disruptions/history/{record_id}")
+        assert detail.status_code == 200
+        assert (
+            detail.json()["analysis"]["recommended_recovery_plan"][
+                "order_allocations"
+            ]
+            == []
+        )
+    finally:
+        db_session.query(DisruptionAnalysisRecord).filter(
+            DisruptionAnalysisRecord.id == record_id
+        ).delete(synchronize_session=False)
+        db_session.commit()
 
 
 def test_unknown_disruption_does_not_create_history(db_session):

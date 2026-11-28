@@ -191,9 +191,26 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
         )
         assert battery_impact["demand_quantity"] == 22
         assert battery_impact["shortage_quantity"] == 22
-        assert any(
-            investigation["supplier"]["id"] == unavailable_id
-            for investigation in report["investigations"]
+        investigation = next(
+            item
+            for item in report["investigations"]
+            if item["supplier"]["id"] == unavailable_id
+        )
+        order_breakdown = next(
+            item
+            for item in investigation["analysis"]["recommended_recovery_plan"][
+                "order_allocations"
+            ]
+            if item["order_id"] == order_id
+        )
+        assert order_breakdown["inventory_covered_quantity"] == 0
+        assert order_breakdown["unresolved_quantity"] == 0
+        assert (
+            sum(
+                allocation["quantity"]
+                for allocation in order_breakdown["alternative_allocations"]
+            )
+            == 12
         )
 
         assert report["decisions"]
@@ -236,9 +253,20 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
         report_list = client.get(f"{AGENT_URL}/reports?limit=1&offset=0")
         assert report_list.status_code == 200
         assert report_list.json()["reports"][0]["id"] == report_id
-        assert client.get(
+        persisted_report = client.get(
             f"{AGENT_URL}/reports/{report_id}"
-        ).json()["id"] == report_id
+        ).json()
+        assert persisted_report["id"] == report_id
+        persisted_investigation = next(
+            item
+            for item in persisted_report["investigations"]
+            if item["supplier"]["id"] == unavailable_id
+        )
+        assert persisted_investigation["analysis"][
+            "recommended_recovery_plan"
+        ]["order_allocations"] == investigation["analysis"][
+            "recommended_recovery_plan"
+        ]["order_allocations"]
 
         decision_list = client.get(
             f"{AGENT_URL}/decisions?limit=500&offset=0"

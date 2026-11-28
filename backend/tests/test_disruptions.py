@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 import pytest
@@ -488,6 +489,483 @@ def test_missing_price_does_not_produce_zero_cost_recovery(db_session):
         )
 
 
+def test_order_allocations_follow_priority_and_due_date(db_session):
+    product = "Order-Level Allocation Priority Product"
+    primary = create_supplier(
+        db_session, "SUP-T21-PRIMARY", "Order Priority Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T21-ALT",
+        "Order Priority Alternative",
+        capacity=9,
+        unit_price=5,
+        lead_time=2,
+    )
+    db_session.add(
+        SupplierProduct(supplier_id=alternative.id, product_name=product)
+    )
+    db_session.add(
+        Inventory(
+            product_name=product,
+            available_quantity=6,
+            reorder_threshold=0,
+        )
+    )
+    now = datetime.now(timezone.utc)
+    normal_earlier = Order(
+        product_name=product,
+        quantity=4,
+        priority="normal",
+        due_date=now + timedelta(days=1),
+        status="pending",
+        supplier_id=primary.id,
+    )
+    high_later = Order(
+        product_name=product,
+        quantity=4,
+        priority="high",
+        due_date=now + timedelta(days=5),
+        status="pending",
+        supplier_id=primary.id,
+    )
+    high_earlier = Order(
+        product_name=product,
+        quantity=4,
+        priority="high",
+        due_date=now + timedelta(days=2),
+        status="pending",
+        supplier_id=primary.id,
+    )
+    normal_missing_first = Order(
+        product_name=product,
+        quantity=2,
+        priority="normal",
+        due_date=None,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    low_missing = Order(
+        product_name=product,
+        quantity=1,
+        priority="low",
+        due_date=None,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    normal_missing_second = Order(
+        product_name=product,
+        quantity=3,
+        priority="normal",
+        due_date=None,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    db_session.add_all(
+        [
+            normal_earlier,
+            high_later,
+            high_earlier,
+            normal_missing_first,
+            low_missing,
+            normal_missing_second,
+        ]
+    )
+    db_session.commit()
+    try:
+        response = analyze("SUP-T21-PRIMARY")
+        assert response.status_code == 200
+        plan = response.json()["recommended_recovery_plan"]
+        details = plan["order_allocations"]
+        assert [item["order_id"] for item in details] == [
+            high_earlier.id,
+            high_later.id,
+            normal_earlier.id,
+            normal_missing_first.id,
+            normal_missing_second.id,
+            low_missing.id,
+        ]
+        product_coverage = next(
+            item
+            for item in response.json()["inventory_coverage"]
+            if item["product_name"] == product
+        )
+        assert sum(
+            item["inventory_covered_quantity"] for item in details
+        ) == product_coverage["covered_quantity"] == 6
+        by_order = {item["order_id"]: item for item in details}
+        assert by_order[high_earlier.id]["inventory_covered_quantity"] == 4
+        assert by_order[high_later.id]["inventory_covered_quantity"] == 2
+        assert by_order[normal_earlier.id]["inventory_covered_quantity"] == 0
+        assert by_order[normal_missing_first.id]["due_date"] is None
+        assert by_order[normal_missing_second.id]["due_date"] is None
+        assert (
+            by_order[high_later.id]["alternative_allocations"][0]["quantity"]
+            == 2
+        )
+        assert (
+            by_order[normal_earlier.id]["alternative_allocations"][0][
+                "quantity"
+            ]
+            == 4
+        )
+        assert (
+            by_order[normal_missing_first.id]["alternative_allocations"][0][
+                "quantity"
+            ]
+            == 2
+        )
+        assert (
+            by_order[normal_missing_second.id]["alternative_allocations"][0][
+                "quantity"
+            ]
+            == 1
+        )
+        assert by_order[normal_missing_second.id]["unresolved_quantity"] == 2
+        assert by_order[low_missing.id]["unresolved_quantity"] == 1
+
+        for item in details:
+            allocated = sum(
+                allocation["quantity"]
+                for allocation in item["alternative_allocations"]
+            )
+            assert (
+                item["inventory_covered_quantity"]
+                + allocated
+                + item["unresolved_quantity"]
+                == item["quantity"]
+            )
+            assert (
+                item["inventory_covered_quantity"] + allocated
+                <= item["quantity"]
+            )
+
+        assert plan["status"] == "partially_covered"
+        assert plan["uncovered_shortages"] == [
+            {
+                "product_name": product,
+                "quantity": 3,
+                "reason": "Available alternative supplier capacity is insufficient.",
+            }
+        ]
+        assert sum(
+            item["quantity"] for item in plan["allocations"]
+        ) == sum(
+            allocation["quantity"]
+            for item in details
+            for allocation in item["alternative_allocations"]
+        ) == 9
+        assert plan["allocations"][0]["estimated_cost"] == 45.0
+        assert plan["total_estimated_cost"] is None
+        assert plan["cost_estimate_complete"] is False
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+def test_urgent_orders_are_allocated_before_other_priorities(db_session):
+    product = "Urgent Allocation Priority Product"
+    primary = create_supplier(
+        db_session, "SUP-T22-PRIMARY", "Urgent Priority Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T22-ALT",
+        "Urgent Priority Alternative",
+        capacity=1,
+    )
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+        ]
+    )
+    priority_values = (
+        "low",
+        "normal",
+        "high",
+        "urgent",
+        "legacy-priority-a",
+        "legacy-priority-b",
+    )
+    orders_by_priority = {
+        priority: Order(
+            product_name=product,
+            quantity=1,
+            priority=priority,
+            status="pending",
+            supplier_id=primary.id,
+        )
+        for priority in priority_values
+    }
+    db_session.add_all(orders_by_priority.values())
+    db_session.commit()
+    try:
+        response = analyze("SUP-T22-PRIMARY")
+        assert response.status_code == 200
+        plan = response.json()["recommended_recovery_plan"]
+        details = plan["order_allocations"]
+        assert [item["priority"] for item in details] == [
+            "urgent",
+            "high",
+            "normal",
+            "low",
+            "legacy-priority-a",
+            "legacy-priority-b",
+        ]
+        assert [item["order_id"] for item in details] == [
+            orders_by_priority[priority].id
+            for priority in (
+                "urgent",
+                "high",
+                "normal",
+                "low",
+                "legacy-priority-a",
+                "legacy-priority-b",
+            )
+        ]
+        assert details[0]["alternative_allocations"][0]["quantity"] == 1
+        assert all(
+            not item["alternative_allocations"] for item in details[1:]
+        )
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+def test_equal_known_due_dates_use_order_id_tiebreaker(db_session):
+    product = "Equal Due Date Order Tie Product"
+    primary = create_supplier(
+        db_session, "SUP-T23-PRIMARY", "Equal Due Date Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T23-ALT",
+        "Equal Due Date Alternative",
+        capacity=1,
+    )
+    due_date = datetime.now(timezone.utc) + timedelta(days=3)
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+        ]
+    )
+    first_order = Order(
+        product_name=product,
+        quantity=1,
+        priority="high",
+        due_date=due_date,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    second_order = Order(
+        product_name=product,
+        quantity=1,
+        priority="high",
+        due_date=due_date,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    db_session.add_all([first_order, second_order])
+    db_session.commit()
+    try:
+        response = analyze("SUP-T23-PRIMARY")
+        assert response.status_code == 200
+        details = response.json()["recommended_recovery_plan"][
+            "order_allocations"
+        ]
+        assert [item["order_id"] for item in details] == [
+            first_order.id,
+            second_order.id,
+        ]
+        assert details[0]["alternative_allocations"][0]["quantity"] == 1
+        assert details[1]["alternative_allocations"] == []
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+def test_shipped_orders_remain_affected_and_receive_warning(db_session):
+    product = "Shipped Order Recovery Product"
+    primary = create_supplier(
+        db_session, "SUP-T24-PRIMARY", "Shipped Order Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T24-ALT",
+        "Shipped Order Alternative",
+        capacity=1,
+    )
+    order = Order(
+        product_name=product,
+        quantity=2,
+        priority="normal",
+        status="shipped",
+        supplier_id=primary.id,
+    )
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+            order,
+        ]
+    )
+    db_session.commit()
+    try:
+        response = analyze("SUP-T24-PRIMARY")
+        assert response.status_code == 200
+        result = response.json()
+        assert any(
+            affected["id"] == order.id and affected["status"] == "shipped"
+            for affected in result["affected_orders"]
+        )
+        plan_order = next(
+            item
+            for item in result["recommended_recovery_plan"]["order_allocations"]
+            if item["order_id"] == order.id
+        )
+        assert plan_order["alternative_allocations"][0]["quantity"] == 1
+        assert any(
+            "already shipped" in warning
+            for warning in result["risks_and_warnings"]
+        )
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+def test_nonpositive_legacy_order_quantities_are_zeroed_for_recovery(
+    db_session,
+):
+    product = "Invalid Legacy Order Quantity Product"
+    primary = create_supplier(
+        db_session, "SUP-T25-PRIMARY", "Invalid Quantity Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T25-ALT",
+        "Invalid Quantity Alternative",
+        capacity=1,
+    )
+    orders = [
+        Order(
+            product_name=product,
+            quantity=-4,
+            priority="high",
+            status="pending",
+            supplier_id=primary.id,
+        ),
+        Order(
+            product_name=product,
+            quantity=0,
+            priority="normal",
+            status="pending",
+            supplier_id=primary.id,
+        ),
+        Order(
+            product_name=product,
+            quantity=3,
+            priority="low",
+            status="pending",
+            supplier_id=primary.id,
+        ),
+    ]
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=1,
+                reorder_threshold=0,
+            ),
+            *orders,
+        ]
+    )
+    db_session.commit()
+    try:
+        response = analyze("SUP-T25-PRIMARY")
+        assert response.status_code == 200
+        result = response.json()
+        coverage = result["inventory_coverage"][0]
+        assert coverage["demand_quantity"] == 3
+        assert coverage["covered_quantity"] == 1
+        assert coverage["shortage_quantity"] == 2
+        assert all(
+            value >= 0
+            for value in (
+                coverage["available_quantity"],
+                coverage["covered_quantity"],
+                coverage["shortage_quantity"],
+            )
+        )
+        plan = result["recommended_recovery_plan"]
+        assert all(
+            allocation["quantity"] >= 0
+            for allocation in plan["allocations"]
+        )
+        assert sum(
+            item["inventory_covered_quantity"]
+            for item in plan["order_allocations"]
+        ) == coverage["covered_quantity"]
+        assert all(
+            item["quantity"] >= 0
+            and item["inventory_covered_quantity"] >= 0
+            and item["unresolved_quantity"] >= 0
+            and all(
+                allocation["quantity"] >= 0
+                for allocation in item["alternative_allocations"]
+            )
+            for item in plan["order_allocations"]
+        )
+        assert any(
+            "Nonpositive order quantities were treated as zero" in warning
+            for warning in result["risks_and_warnings"]
+        )
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
 def test_global_supplier_prices_are_normalized_per_product(db_session):
     low_demand_product = "Per Product Ranking Low Demand"
     high_demand_product = "Per Product Ranking High Demand"
@@ -661,11 +1139,12 @@ def test_alternative_capacity_is_shared_across_products(
     orders = [
         Order(
             product_name=product,
-            quantity=60,
+            quantity=30,
             status="pending",
             supplier_id=primary.id,
         )
         for product in products
+        for _ in range(2)
     ]
     db_session.add_all(mappings + inventory + orders)
     db_session.commit()
@@ -687,6 +1166,37 @@ def test_alternative_capacity_is_shared_across_products(
         for supplier, capacity in zip(alternatives, supplier_capacities):
             assert allocations_by_supplier.get(supplier.id, 0) <= capacity
 
+        order_allocations_by_key = {}
+        order_unresolved_by_product = {}
+        for detail in plan["order_allocations"]:
+            sourced = sum(
+                allocation["quantity"]
+                for allocation in detail["alternative_allocations"]
+            )
+            assert (
+                detail["inventory_covered_quantity"]
+                + sourced
+                + detail["unresolved_quantity"]
+                == detail["quantity"]
+            )
+            order_unresolved_by_product[detail["product_name"]] = (
+                order_unresolved_by_product.get(detail["product_name"], 0)
+                + detail["unresolved_quantity"]
+            )
+            for allocation in detail["alternative_allocations"]:
+                key = (detail["product_name"], allocation["supplier_id"])
+                order_allocations_by_key[key] = (
+                    order_allocations_by_key.get(key, 0)
+                    + allocation["quantity"]
+                )
+
+        product_allocations_by_key = {
+            (allocation["product_name"], allocation["supplier_id"]):
+            allocation["quantity"]
+            for allocation in plan["allocations"]
+        }
+        assert order_allocations_by_key == product_allocations_by_key
+        assert sum(order_unresolved_by_product.values()) == 120 - expected_allocated
         uncovered = sum(
             item["quantity"] for item in plan["uncovered_shortages"]
         )
