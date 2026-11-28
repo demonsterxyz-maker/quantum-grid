@@ -134,9 +134,11 @@ class ScoreBreakdown(BaseModel):
     product_compatibility: float
     capacity: float
     reliability: float
-    unit_price: float
-    lead_time: float
+    unit_price: Optional[float]
+    lead_time: Optional[float]
     weights: Dict[str, float]
+    scored_weight: float = 1.0
+    missing_components: List[str] = Field(default_factory=list)
 
 
 class RankedAlternative(BaseModel):
@@ -192,7 +194,7 @@ class RecoveryAllocation(BaseModel):
     quantity: int
     unit_price: Optional[float] = None
     lead_time: Optional[int] = None
-    estimated_cost: float
+    estimated_cost: Optional[float] = None
 
 
 class UncoveredShortage(BaseModel):
@@ -215,7 +217,8 @@ class RecoveryPlan(BaseModel):
     ]
     summary: str
     allocations: List[RecoveryAllocation]
-    total_estimated_cost: float
+    total_estimated_cost: Optional[float]
+    cost_estimate_complete: Optional[bool] = None
     uncovered_shortages: List[UncoveredShortage]
     actions: List[str]
 

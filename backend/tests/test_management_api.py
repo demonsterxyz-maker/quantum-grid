@@ -229,6 +229,24 @@ def test_supplier_crud_and_delete_preserves_order(db_session):
     db_session.commit()
 
 
+def test_supplier_creation_preserves_missing_price_and_lead_time():
+    created = client.post(
+        "/api/v1/suppliers",
+        json={
+            "supplier_code": "SUP-API-UNKNOWN-METRICS",
+            "name": "Supplier With Unknown Metrics",
+        },
+    )
+    assert created.status_code == 201
+    supplier_id = created.json()["id"]
+    try:
+        assert created.json()["unit_price"] is None
+        assert created.json()["lead_time"] is None
+    finally:
+        deleted = client.delete(f"/api/v1/suppliers/{supplier_id}")
+        assert deleted.status_code == 200
+
+
 def test_supplier_validation_conflicts_and_missing_records():
     assert client.post(
         "/api/v1/suppliers",

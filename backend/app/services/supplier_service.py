@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
+from sqlalchemy import null
 from sqlalchemy.orm import Session
 
 from ..models import Supplier
@@ -82,8 +83,8 @@ class SupplierService:
             location=location,
             reliability_score=reliability_score,
             capacity=capacity,
-            unit_price=unit_price,
-            lead_time=lead_time,
+            unit_price=null() if unit_price is None else unit_price,
+            lead_time=null() if lead_time is None else lead_time,
             availability_status=availability_status,
         )
         self.db.add(db_supplier)

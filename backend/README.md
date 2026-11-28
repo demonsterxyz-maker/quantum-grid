@@ -73,7 +73,9 @@ The API will be available at `http://127.0.0.1:8000` (interactive docs at `/docs
 Supplier codes are unique when provided. Supplier creation and updates accept
 `name`, `supplier_code`, `location`, `reliability_score` (0-100), `capacity`,
 `unit_price`, `lead_time`, and `availability_status`. Duplicate codes return
-HTTP `409`; missing resource IDs return `404`.
+HTTP `409`; missing resource IDs return `404`. An omitted `unit_price` or
+`lead_time` remains unknown (`null`); enter `0` explicitly for a known free
+price or immediate lead time.
 
 Inventory changes accept `available_quantity` and `reorder_threshold` as
 non-negative integers. The low-stock endpoint returns items where
@@ -231,7 +233,9 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
           "reliability": 0.3,
           "unit_price": 0.2,
           "lead_time": 0.15
-        }
+        },
+        "scored_weight": 1.0,
+        "missing_components": []
       },
       "warnings": []
     }
@@ -265,7 +269,9 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
               "reliability": 0.3,
               "unit_price": 0.2,
               "lead_time": 0.15
-            }
+            },
+            "scored_weight": 1.0,
+            "missing_components": []
           }
         }
       ]
@@ -287,6 +293,7 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
       }
     ],
     "total_estimated_cost": 830.5,
+    "cost_estimate_complete": true,
     "uncovered_shortages": [],
     "actions": [
       "Source 55 unit(s) of Battery Cells from SUP-004 (Delta Freight Systems) at $15.10/unit, lead time 7 day(s); estimated cost $830.50."
@@ -318,13 +325,28 @@ score = 100 * (
 
 - `capacity = min(supplier.capacity / shortage, 1)`
 - `reliability = reliability_score / 100`
-- `unit_price = lowest_candidate_price / candidate_price`
-- `lead_time = lowest_candidate_lead_time / candidate_lead_time`
+- For price and lead time, a candidate's score is the best non-negative
+  candidate value divided by its value, clamped to `0..1`. If the best value
+  is zero, zero-valued candidates score `1` and positive values score `0`.
+- A missing price or lead time remains unknown: its score component is `null`
+  and contributes no points. Scores are not renormalized; `scored_weight` and
+  `missing_components` in `score_breakdown` show how much of the fixed-weight
+  score was actually evaluated.
 
-Each component is clamped to `0..1`. Shortages are allocated greedily to the
-highest-ranked compatible suppliers, respecting each supplier's capacity.
-Plan status is one of `no_action_required`, `fully_covered_by_inventory`,
-`fully_covered`, `partially_covered`, or `no_solution`.
+Per-product rankings normalize price and lead time only against candidates for
+that product. The overall supplier ranking aggregates those normalized
+components weighted by each compatible product's shortage, and compares
+capacity against the supplier's combined compatible shortage; it does not
+compare raw prices across different products. Shortages are allocated
+greedily to the highest-ranked compatible suppliers, sharing each supplier's
+capacity across all products in the analysis.
+
+An allocation with an unknown unit price has `estimated_cost: null`; the plan's
+`total_estimated_cost` is also `null` unless all shortages are covered and
+every allocation has a known price. `cost_estimate_complete` reports whether
+that total is complete. Plan status is one of `no_action_required`,
+`fully_covered_by_inventory`, `fully_covered`, `partially_covered`, or
+`no_solution`.
 
 ### Data model additions
 

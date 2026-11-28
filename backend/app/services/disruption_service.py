@@ -66,7 +66,7 @@ class DisruptionAnalysisService:
         affected_products = self._aggregate_demand(orders)
         coverage = self._build_inventory_coverage(affected_products)
         rankings = self._build_rankings(supplier.id, coverage)
-        alternatives = self._build_alternative_suppliers(supplier.id, coverage)
+        alternatives = self._build_alternative_suppliers(coverage, rankings)
         plan = self._build_recovery_plan(coverage, rankings)
         warnings = self._build_warnings(supplier, orders, coverage, rankings)
 
@@ -218,12 +218,12 @@ class DisruptionAnalysisService:
         prices = [
             supplier.unit_price
             for supplier in suppliers
-            if supplier.unit_price is not None and supplier.unit_price > 0
+            if supplier.unit_price is not None and supplier.unit_price >= 0
         ]
         leads = [
             supplier.lead_time
             for supplier in suppliers
-            if supplier.lead_time is not None and supplier.lead_time > 0
+            if supplier.lead_time is not None and supplier.lead_time >= 0
         ]
         return (
             min(prices) if prices else None,
@@ -245,39 +245,72 @@ class DisruptionAnalysisService:
             if shortage_quantity > 0
             else 1.0
         )
+        price = DisruptionAnalysisService._relative_score(
+            supplier.unit_price, min_price
+        )
+        lead_time = DisruptionAnalysisService._relative_score(
+            supplier.lead_time, min_lead_time
+        )
+        return DisruptionAnalysisService._compose_score(
+            compatibility,
+            capacity,
+            reliability,
+            price,
+            lead_time,
+        )
 
-        if (
-            min_price is not None
-            and supplier.unit_price is not None
-            and supplier.unit_price > 0
-        ):
-            price = _clamp(min_price / supplier.unit_price)
-        else:
-            price = 0.0
+    @staticmethod
+    def _relative_score(
+        value: Optional[float], best_value: Optional[float]
+    ) -> Optional[float]:
+        """Score a lower-is-better metric without treating zero as missing."""
+        if value is None or value < 0 or best_value is None:
+            return None
+        if best_value == 0:
+            return 1.0 if value == 0 else 0.0
+        return _clamp(best_value / value)
 
-        if (
-            min_lead_time is not None
-            and supplier.lead_time is not None
-            and supplier.lead_time > 0
-        ):
-            lead_time = _clamp(min_lead_time / supplier.lead_time)
-        else:
-            lead_time = 0.0
-
+    @staticmethod
+    def _compose_score(
+        compatibility: float,
+        capacity: float,
+        reliability: float,
+        unit_price: Optional[float],
+        lead_time: Optional[float],
+    ) -> Tuple[ScoreBreakdown, float]:
+        components = {
+            "product_compatibility": compatibility,
+            "capacity": capacity,
+            "reliability": reliability,
+            "unit_price": unit_price,
+            "lead_time": lead_time,
+        }
+        missing_components = [
+            name for name, value in components.items() if value is None
+        ]
+        scored_weight = sum(
+            SCORING_WEIGHTS[name]
+            for name, value in components.items()
+            if value is not None
+        )
+        total = 100.0 * sum(
+            value * SCORING_WEIGHTS[name]
+            for name, value in components.items()
+            if value is not None
+        )
         breakdown = ScoreBreakdown(
             product_compatibility=round(compatibility, 4),
             capacity=round(capacity, 4),
             reliability=round(reliability, 4),
-            unit_price=round(price, 4),
-            lead_time=round(lead_time, 4),
+            unit_price=(
+                round(unit_price, 4) if unit_price is not None else None
+            ),
+            lead_time=(
+                round(lead_time, 4) if lead_time is not None else None
+            ),
             weights=dict(SCORING_WEIGHTS),
-        )
-        total = 100.0 * (
-            compatibility * SCORING_WEIGHTS["product_compatibility"]
-            + capacity * SCORING_WEIGHTS["capacity"]
-            + reliability * SCORING_WEIGHTS["reliability"]
-            + price * SCORING_WEIGHTS["unit_price"]
-            + lead_time * SCORING_WEIGHTS["lead_time"]
+            scored_weight=round(scored_weight, 4),
+            missing_components=missing_components,
         )
         return breakdown, round(total, 2)
 
@@ -363,50 +396,68 @@ class DisruptionAnalysisService:
         return rankings
 
     def _build_alternative_suppliers(
-        self, disrupted_supplier_id: int, coverage: List[InventoryCoverage]
+        self,
+        coverage: List[InventoryCoverage],
+        rankings: List[ProductRanking],
     ) -> List[AlternativeSupplier]:
-        """Build a unique, globally ranked list of alternative suppliers."""
-        shortages = {
+        """Aggregate per-product scores without comparing raw product prices."""
+        shortage_by_product = {
             item.product_name: item.shortage_quantity
             for item in coverage
             if item.shortage_quantity > 0
         }
-        if not shortages:
+        if not shortage_by_product:
             return []
 
-        total_shortage = sum(shortages.values())
-        unique: Dict[int, Dict[str, object]] = {}
-        for product_name in sorted(shortages):
-            for supplier in self._candidate_suppliers(
-                disrupted_supplier_id, product_name
-            ):
-                entry = unique.setdefault(
-                    supplier.id,
-                    {
-                        "supplier": supplier,
-                        "products": set(),
-                        "shortage": 0,
-                    },
-                )
-                products = entry["products"]
-                if product_name not in products:  # type: ignore[operator]
-                    products.add(product_name)  # type: ignore[union-attr]
-                    entry["shortage"] = (
-                        int(entry["shortage"]) + shortages[product_name]
-                    )
-
-        suppliers = [entry["supplier"] for entry in unique.values()]  # type: ignore[misc]
-        min_price, min_lead_time = self._min_price_and_lead(suppliers)
+        candidates_by_supplier: Dict[
+            int, Dict[str, RankedAlternative]
+        ] = {}
+        for ranking in rankings:
+            for candidate in ranking.candidates:
+                candidates_by_supplier.setdefault(
+                    candidate.supplier_id, {}
+                )[ranking.product_name] = candidate
 
         alternatives: List[AlternativeSupplier] = []
-        for entry in unique.values():
-            supplier = entry["supplier"]
-            compatible_products = sorted(entry["products"])  # type: ignore[arg-type]
-            compatible_shortage = int(entry["shortage"])
-            breakdown, total = self._score(
-                supplier, total_shortage, min_price, min_lead_time
+        for product_candidates in candidates_by_supplier.values():
+            compatible_products = sorted(product_candidates)
+            compatible_shortage = sum(
+                shortage_by_product[product_name]
+                for product_name in compatible_products
             )
-            capacity = supplier.capacity or 0
+            representative = product_candidates[compatible_products[0]]
+            capacity = representative.capacity
+            capacity_score = _clamp(capacity / compatible_shortage)
+            reliability = _clamp(
+                (representative.reliability_score or 0) / 100.0
+            )
+            unit_price_score = self._weighted_product_component(
+                [
+                    (
+                        product_candidates[product_name]
+                        .score_breakdown.unit_price,
+                        shortage_by_product[product_name],
+                    )
+                    for product_name in compatible_products
+                ]
+            )
+            lead_time_score = self._weighted_product_component(
+                [
+                    (
+                        product_candidates[product_name]
+                        .score_breakdown.lead_time,
+                        shortage_by_product[product_name],
+                    )
+                    for product_name in compatible_products
+                ]
+            )
+            breakdown, total = self._compose_score(
+                1.0,
+                capacity_score,
+                reliability,
+                unit_price_score,
+                lead_time_score,
+            )
             warnings: List[str] = []
             if capacity < compatible_shortage:
                 warnings.append(
@@ -414,15 +465,25 @@ class DisruptionAnalysisService:
                     f"{capacity} is below the compatible shortage "
                     f"{compatible_shortage}."
                 )
+            if unit_price_score is None:
+                warnings.append(
+                    "Unit-price ranking data is missing for at least one "
+                    "compatible product."
+                )
+            if lead_time_score is None:
+                warnings.append(
+                    "Lead-time ranking data is missing for at least one "
+                    "compatible product."
+                )
             alternatives.append(
                 AlternativeSupplier(
-                    supplier_id=supplier.id,
-                    supplier_code=supplier.supplier_code,
-                    name=supplier.name,
-                    reliability_score=supplier.reliability_score,
+                    supplier_id=representative.supplier_id,
+                    supplier_code=representative.supplier_code,
+                    name=representative.name,
+                    reliability_score=representative.reliability_score,
                     capacity=capacity,
-                    unit_price=supplier.unit_price,
-                    lead_time=supplier.lead_time,
+                    unit_price=representative.unit_price,
+                    lead_time=representative.lead_time,
                     compatible_products=compatible_products,
                     compatible_shortage_quantity=compatible_shortage,
                     can_cover_shortage=capacity >= compatible_shortage,
@@ -442,6 +503,22 @@ class DisruptionAnalysisService:
         )
         return alternatives
 
+    @staticmethod
+    def _weighted_product_component(
+        values: List[Tuple[Optional[float], int]],
+    ) -> Optional[float]:
+        """Aggregate normalized component scores by each product's shortage."""
+        if not values or any(value is None for value, _ in values):
+            return None
+        total_shortage = sum(shortage for _, shortage in values)
+        if total_shortage <= 0:
+            return None
+        return sum(
+            value * shortage
+            for value, shortage in values
+            if value is not None
+        ) / total_shortage
+
     # ------------------------------------------------------------------
     # Recovery plan
     # ------------------------------------------------------------------
@@ -457,6 +534,7 @@ class DisruptionAnalysisService:
                 summary="No open customer orders depend on this supplier.",
                 allocations=[],
                 total_estimated_cost=0.0,
+                cost_estimate_complete=True,
                 uncovered_shortages=[],
                 actions=["No recovery action is required."],
             )
@@ -470,6 +548,7 @@ class DisruptionAnalysisService:
                 summary="Available inventory covers all affected demand.",
                 allocations=[],
                 total_estimated_cost=0.0,
+                cost_estimate_complete=True,
                 uncovered_shortages=[],
                 actions=[
                     "Reserve the required inventory for the affected orders."
@@ -502,8 +581,11 @@ class DisruptionAnalysisService:
                     continue
 
                 quantity = min(remaining, available)
-                unit_price = candidate.unit_price or 0.0
-                estimated_cost = round(quantity * unit_price, 2)
+                estimated_cost = (
+                    round(quantity * candidate.unit_price, 2)
+                    if candidate.unit_price is not None
+                    else None
+                )
                 allocations.append(
                     RecoveryAllocation(
                         product_name=item.product_name,
@@ -537,8 +619,21 @@ class DisruptionAnalysisService:
             item.shortage_quantity for item in active_shortages
         )
         allocated_quantity = sum(allocation.quantity for allocation in allocations)
-        total_cost = round(
-            sum(allocation.estimated_cost for allocation in allocations), 2
+        cost_estimate_complete = not uncovered and all(
+            allocation.estimated_cost is not None
+            for allocation in allocations
+        )
+        total_cost = (
+            round(
+                sum(
+                    allocation.estimated_cost
+                    for allocation in allocations
+                    if allocation.estimated_cost is not None
+                ),
+                2,
+            )
+            if cost_estimate_complete
+            else None
         )
 
         if not uncovered:
@@ -563,14 +658,28 @@ class DisruptionAnalysisService:
 
         actions: List[str] = []
         for allocation in allocations:
+            price_description = (
+                f"${allocation.unit_price:.2f}/unit"
+                if allocation.unit_price is not None
+                else "an unknown unit price"
+            )
+            lead_time_description = (
+                f"{allocation.lead_time} day(s)"
+                if allocation.lead_time is not None
+                else "an unknown lead time"
+            )
+            cost_description = (
+                f"${allocation.estimated_cost:.2f}"
+                if allocation.estimated_cost is not None
+                else "unavailable because the unit price is unknown"
+            )
             actions.append(
                 f"Source {allocation.quantity} unit(s) of "
                 f"{allocation.product_name} from "
                 f"{allocation.supplier_code or allocation.supplier_id} "
-                f"({allocation.supplier_name}) at "
-                f"${(allocation.unit_price or 0.0):.2f}/unit, lead time "
-                f"{allocation.lead_time} day(s); estimated cost "
-                f"${allocation.estimated_cost:.2f}."
+                f"({allocation.supplier_name}) at {price_description}, "
+                f"lead time {lead_time_description}; estimated cost "
+                f"{cost_description}."
             )
         for shortage in uncovered:
             actions.append(
@@ -583,6 +692,7 @@ class DisruptionAnalysisService:
             summary=summary,
             allocations=allocations,
             total_estimated_cost=total_cost,
+            cost_estimate_complete=cost_estimate_complete,
             uncovered_shortages=uncovered,
             actions=actions,
         )
@@ -646,6 +756,25 @@ class DisruptionAnalysisService:
                     f"cover the {ranking.product_name} shortage of "
                     f"{ranking.shortage_quantity} unit(s)."
                 )
+
+        if any(
+            candidate.unit_price is None
+            for ranking in rankings
+            for candidate in ranking.candidates
+        ):
+            warnings.append(
+                "Some alternative suppliers have no unit-price data; their "
+                "cost estimates and price scores are incomplete."
+            )
+        if any(
+            candidate.lead_time is None
+            for ranking in rankings
+            for candidate in ranking.candidates
+        ):
+            warnings.append(
+                "Some alternative suppliers have no lead-time data; their "
+                "lead-time scores are incomplete."
+            )
 
         shipped = [
             order
