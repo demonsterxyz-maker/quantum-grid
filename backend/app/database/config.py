@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -46,6 +47,15 @@ def _ensure_sqlite_directory(url: str) -> None:
     if not database or database == ":memory:":
         return
     Path(database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
+
+def _set_sqlite_foreign_keys(
+    dbapi_connection: sqlite3.Connection,
+    _connection_record: object,
+) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
 
 
 def get_engine() -> Engine:
@@ -113,6 +123,17 @@ def _apply_sqlite_migrations(engine: Engine) -> None:
                 )
 
 
+def _enable_sqlite_foreign_keys(engine: Engine) -> None:
+    """Enable SQLite foreign-key checks for existing and future connections."""
+    if engine.dialect.name != "sqlite":
+        return
+
+    if not event.contains(engine, "connect", _set_sqlite_foreign_keys):
+        event.listen(engine, "connect", _set_sqlite_foreign_keys)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+
 def init_db(engine: Optional[Engine] = None) -> None:
     """Create every table registered on ``Base.metadata`` if missing.
 
@@ -123,6 +144,7 @@ def init_db(engine: Optional[Engine] = None) -> None:
     from ..agents import models as agent_models  # noqa: F401
 
     target_engine = engine or get_engine()
+    _enable_sqlite_foreign_keys(target_engine)
     Base.metadata.create_all(bind=target_engine, checkfirst=True)
     _apply_sqlite_migrations(target_engine)
 

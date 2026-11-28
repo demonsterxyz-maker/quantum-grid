@@ -29,7 +29,10 @@ from .services.disruption_service import (
 )
 from .services.disruption_history_service import DisruptionHistoryService
 from .services.inventory_service import InventoryService
-from .services.order_service import OrderService
+from .services.order_service import (
+    InvalidOrderStatusTransitionError,
+    OrderService,
+)
 from .services.seed_service import seed_all
 from .services.supplier_service import SupplierService
 
@@ -277,6 +280,15 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)) -> dict:
     return _order_data(order)
 
 
+@app.get("/api/v1/orders/{order_id}")
+def get_order(order_id: int, db: Session = Depends(get_db)) -> dict:
+    """Return one order."""
+    order = OrderService(db).get_by_id(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return _order_data(order)
+
+
 @app.patch("/api/v1/orders/{order_id}")
 @app.patch("/api/v1/orders/{order_id}/status")
 def update_order_status(
@@ -285,7 +297,10 @@ def update_order_status(
     db: Session = Depends(get_db),
 ) -> dict:
     """Update an order's lifecycle status."""
-    order = OrderService(db).update(order_id, status=payload.status)
+    try:
+        order = OrderService(db).update(order_id, status=payload.status)
+    except InvalidOrderStatusTransitionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
     return _order_data(order)

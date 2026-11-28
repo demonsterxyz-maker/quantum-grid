@@ -56,6 +56,7 @@ The API will be available at `http://127.0.0.1:8000` (interactive docs at `/docs
 | `GET` | `/api/v1/inventory/low-stock` | List items below reorder threshold |
 | `GET` | `/api/v1/orders` | List all orders |
 | `POST` | `/api/v1/orders` | Create an order |
+| `GET` | `/api/v1/orders/{order_id}` | Get one order |
 | `PATCH` | `/api/v1/orders/{order_id}` | Update an order's status |
 | `PATCH` | `/api/v1/orders/{order_id}/status` | Update an order's status (alias) |
 | `POST` | `/api/v1/disruptions/analyze` | Analyse a supplier disruption and recommend recovery |
@@ -83,6 +84,10 @@ Orders require a non-empty `product_name` and positive `quantity`. They may
 optionally specify an existing `supplier_id` or `supplier_code` (not both).
 The lifecycle status can be `pending`, `processing`, `shipped`, `delivered`,
 or `cancelled`; status updates accept `{"status": "..."}`.
+Allowed transitions are `pending` to `processing` or `cancelled`,
+`processing` to `shipped` or `cancelled`, and `shipped` to `delivered`.
+`delivered` and `cancelled` are terminal. Repeating the current status is
+allowed; disallowed transitions return HTTP `422`.
 
 The disruption analysis endpoint performs a non-destructive simulation: it
 calculates affected open orders, inventory coverage, shortages, alternatives,

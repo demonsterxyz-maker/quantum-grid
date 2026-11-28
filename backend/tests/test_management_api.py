@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from backend.app.main import app
-from backend.app.models import DisruptionAnalysisRecord, Inventory, Order, Supplier
+from backend.app.models import (
+    DisruptionAnalysisRecord,
+    Inventory,
+    Order,
+    Supplier,
+    SupplierProduct,
+)
 
 client = TestClient(app)
 
@@ -76,6 +85,97 @@ def test_database_initialization_preserves_legacy_sqlite_records():
         assert inspector.has_table("agent_analysis_reports")
         assert inspector.has_table("agent_decisions")
         assert inspector.has_table("agent_recovery_plans")
+    finally:
+        engine.dispose()
+
+
+def test_fresh_database_seed_data_and_foreign_keys_are_reliable():
+    from backend.app.database.config import init_db
+    from backend.app.services.order_service import ORDER_SEEDS
+    from backend.app.services.seed_service import seed_all
+    from backend.app.services.supplier_product_service import (
+        SUPPLIER_PRODUCT_SEEDS,
+    )
+    from backend.app.services.supplier_service import SUPPLIER_SEEDS
+
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        init_db(engine)
+        with Session(engine) as session:
+            seed_all(session)
+            first_counts = (
+                session.query(Supplier).count(),
+                session.query(SupplierProduct).count(),
+                session.query(Inventory).count(),
+                session.query(Order).count(),
+            )
+            assert first_counts == (
+                len(SUPPLIER_SEEDS),
+                sum(len(products) for products in SUPPLIER_PRODUCT_SEEDS.values()),
+                5,
+                len(ORDER_SEEDS),
+            )
+            assert {
+                (supplier.supplier_code, product.product_name)
+                for supplier, product in (
+                    session.query(Supplier, SupplierProduct)
+                    .join(SupplierProduct)
+                    .all()
+                )
+            } == {
+                (supplier_code, product_name)
+                for supplier_code, products in SUPPLIER_PRODUCT_SEEDS.items()
+                for product_name in products
+            }
+            assert {
+                (order.product_name, order.quantity, order.supplier.supplier_code)
+                for order in session.query(Order).all()
+            } == {
+                (
+                    order_seed["product_name"],
+                    order_seed["quantity"],
+                    order_seed["supplier_code"],
+                )
+                for order_seed in ORDER_SEEDS
+            }
+            assert session.execute(
+                text("PRAGMA foreign_key_check")
+            ).all() == []
+            assert session.execute(
+                text("PRAGMA foreign_keys")
+            ).scalar_one() == 1
+
+            with pytest.raises(IntegrityError):
+                session.add(
+                    Order(
+                        product_name="Invalid supplier reference",
+                        quantity=1,
+                        supplier_id=999999,
+                    )
+                )
+                session.flush()
+            session.rollback()
+
+            with pytest.raises(IntegrityError):
+                session.add(
+                    SupplierProduct(
+                        supplier_id=999999,
+                        product_name="Invalid supplier mapping",
+                    )
+                )
+                session.flush()
+            session.rollback()
+
+        init_db(engine)
+        with Session(engine) as session:
+            seed_all(session)
+            repeated_counts = (
+                session.query(Supplier).count(),
+                session.query(SupplierProduct).count(),
+                session.query(Inventory).count(),
+                session.query(Order).count(),
+            )
+            assert repeated_counts == first_counts
     finally:
         engine.dispose()
 
@@ -270,9 +370,14 @@ def test_order_create_status_update_and_validation(db_session):
     order_id = created.json()["id"]
     try:
         assert created.json()["status"] == "pending"
+        retrieved = client.get(f"/api/v1/orders/{order_id}")
+        assert retrieved.status_code == 200
+        assert retrieved.json()["id"] == order_id
+        assert retrieved.json()["product_name"] == "API Order Item"
         listed = client.get("/api/v1/orders")
         assert listed.status_code == 200
         assert any(item["id"] == order_id for item in listed.json()["orders"])
+        assert client.get("/api/v1/orders/999999999").status_code == 404
         assert client.patch(
             f"/api/v1/orders/{order_id}",
             json={"status": "not-a-status"},
@@ -290,11 +395,72 @@ def test_order_create_status_update_and_validation(db_session):
         )
         assert updated.status_code == 200
         assert updated.json()["status"] == "shipped"
+        updated = client.patch(
+            f"/api/v1/orders/{order_id}",
+            json={"status": "delivered"},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["status"] == "delivered"
+        rejected = client.patch(
+            f"/api/v1/orders/{order_id}",
+            json={"status": "processing"},
+        )
+        assert rejected.status_code == 422
+        assert client.get(f"/api/v1/orders/{order_id}").json()["status"] == (
+            "delivered"
+        )
     finally:
         db_session.query(Order).filter(Order.id == order_id).delete()
         db_session.commit()
 
 
+def test_order_status_allows_cancellation_and_rejects_skipped_states(db_session):
+    created = client.post(
+        "/api/v1/orders",
+        json={"product_name": "API Order Cancellation", "quantity": 1},
+    )
+    assert created.status_code == 201
+    order_id = created.json()["id"]
+    try:
+        repeated = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "pending"},
+        )
+        assert repeated.status_code == 200
+        assert repeated.json()["status"] == "pending"
+
+        skipped = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "shipped"},
+        )
+        assert skipped.status_code == 422
+        assert client.get(f"/api/v1/orders/{order_id}").json()["status"] == (
+            "pending"
+        )
+
+        processing = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "processing"},
+        )
+        assert processing.status_code == 200
+        cancelled = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "cancelled"},
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "cancelled"
+
+        rejected = client.patch(
+            f"/api/v1/orders/{order_id}/status",
+            json={"status": "processing"},
+        )
+        assert rejected.status_code == 422
+        assert client.get(f"/api/v1/orders/{order_id}").json()["status"] == (
+            "cancelled"
+        )
+    finally:
+        db_session.query(Order).filter(Order.id == order_id).delete()
+        db_session.commit()
 def test_disruption_analysis_is_non_destructive_and_saved(db_session):
     suppliers_before = [
         (row.id, row.availability_status, row.capacity)

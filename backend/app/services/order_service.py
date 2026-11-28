@@ -9,6 +9,18 @@ from sqlalchemy.orm import Session
 
 from ..models import Order, Supplier, SupplierProduct
 
+ORDER_STATUS_TRANSITIONS = {
+    "pending": frozenset({"processing", "cancelled"}),
+    "processing": frozenset({"shipped", "cancelled"}),
+    "shipped": frozenset({"delivered"}),
+    "delivered": frozenset(),
+    "cancelled": frozenset(),
+}
+
+
+class InvalidOrderStatusTransitionError(ValueError):
+    """Raised when an order is moved along a disallowed status transition."""
+
 
 class OrderService:
     """Service class for order operations."""
@@ -71,6 +83,20 @@ class OrderService:
         order = self.get_by_id(order_id)
         if not order:
             return None
+        if "status" in kwargs:
+            current_status = order.status or "pending"
+            requested_status = kwargs["status"]
+            if (
+                requested_status != current_status
+                and requested_status
+                not in ORDER_STATUS_TRANSITIONS.get(
+                    current_status, frozenset()
+                )
+            ):
+                raise InvalidOrderStatusTransitionError(
+                    "Cannot transition order status from "
+                    f"'{current_status}' to '{requested_status}'."
+                )
         for key, value in kwargs.items():
             setattr(order, key, value)
         self.db.commit()
