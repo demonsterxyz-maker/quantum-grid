@@ -71,7 +71,11 @@ def test_database_initialization_preserves_legacy_sqlite_records():
             "Existing Product",
             None,
         )
-        assert inspect(engine).has_table("disruption_analysis_records")
+        inspector = inspect(engine)
+        assert inspector.has_table("disruption_analysis_records")
+        assert inspector.has_table("agent_analysis_reports")
+        assert inspector.has_table("agent_decisions")
+        assert inspector.has_table("agent_recovery_plans")
     finally:
         engine.dispose()
 

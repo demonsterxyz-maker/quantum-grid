@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
+from .agents.router import router as agent_router
 from .database.config import get_database_url, get_engine, get_session_local, init_db
 from .dependencies import get_db
 from .models import Inventory, Order, Supplier  # noqa: F401  # register models
@@ -38,6 +39,7 @@ app = FastAPI(
     version="0.1.0",
     description="Autonomous supply-chain intelligence system - backend foundation",
 )
+app.include_router(agent_router)
 
 
 # Initialize database on startup

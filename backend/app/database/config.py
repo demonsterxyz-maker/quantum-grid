@@ -120,6 +120,7 @@ def init_db(engine: Optional[Engine] = None) -> None:
     before ``create_all`` runs, avoiding a circular import at module load time.
     """
     from .. import models  # noqa: F401  # ensure models are registered
+    from ..agents import models as agent_models  # noqa: F401
 
     target_engine = engine or get_engine()
     Base.metadata.create_all(bind=target_engine, checkfirst=True)

@@ -61,6 +61,13 @@ The API will be available at `http://127.0.0.1:8000` (interactive docs at `/docs
 | `POST` | `/api/v1/disruptions/analyze` | Analyse a supplier disruption and recommend recovery |
 | `GET` | `/api/v1/disruptions/history` | List saved analyses (`limit` 1-500; default 100) |
 | `GET` | `/api/v1/disruptions/history/{record_id}` | Get one saved analysis |
+| `GET` | `/api/v1/agent/status` | Report agent readiness and safety policy |
+| `POST` | `/api/v1/agent/analyze` | Run and persist one read-only agent analysis cycle |
+| `GET` | `/api/v1/agent/reports` | List agent reports (`limit` 1-500; default 50; supports `offset`) |
+| `GET` | `/api/v1/agent/reports/{report_id}` | Get one complete agent report |
+| `GET` | `/api/v1/agent/decisions` | List pending-review recommendations (`limit` 1-500; default 50; supports `offset`) |
+| `GET` | `/api/v1/agent/decisions/{decision_id}` | Get one recommendation decision |
+| `GET` | `/api/v1/agent/plans/{plan_id}` | Get one pending-review recovery plan |
 
 Supplier codes are unique when provided. Supplier creation and updates accept
 `name`, `supplier_code`, `location`, `reliability_score` (0-100), `capacity`,
@@ -82,6 +89,35 @@ calculates affected open orders, inventory coverage, shortages, alternatives,
 recovery allocations, and risk warnings without changing supplier status,
 inventory quantities, or orders. Each successful analysis is saved as an
 immutable response snapshot and can be retrieved from the history endpoints.
+
+## Autonomous Agent Engine
+
+The recommendation-only agent runs a bounded monitor/investigate/reason/plan
+cycle using the existing disruption analysis service and supplier rankings.
+It detects unavailable suppliers, low stock, overdue or unassigned open orders,
+and supplier disruptions; it persists the evidence, review decisions, and a
+recovery plan. The output is deterministic and rule-based, not machine
+learning.
+If any monitor collection reaches its configured row limit, the cycle marks
+the report `scope_limited` and skips disruption investigations rather than
+calling the existing analyzer on data outside that bounded snapshot.
+Recovery plans are also capped at 250 proposed actions; omitted work is
+reported as a scope risk rather than silently treated as a complete plan.
+
+Call `POST /api/v1/agent/analyze` with no request body to run a cycle. The
+response includes affected suppliers, products and orders, investigation
+evidence, risks, pending-review recommendations, estimated costs, and the
+recovery plan. Known open-order quantities are deducted from candidate
+supplier capacity when building recommendations. `GET /api/v1/agent/status`
+reports `execution_enabled: false`, `permitted_actions: "none"`, and
+`authorization_gate: "disabled"`.
+
+The agent never changes supplier availability, inventory, or orders.
+Recommendations remain `pending_review`; this version intentionally provides
+no approval, execution, or executed-action observation endpoint. Reports,
+decisions, and plans are retained in separate audit tables and can be retrieved
+through the agent history endpoints above. List endpoints support `limit`
+(1-500) and `offset` (0 or greater).
 
 ## Disruption Analysis Engine
 
@@ -298,8 +334,9 @@ assignments for databases created before Phase 2.
 
 ### Current limitations
 
-- Supplier capacity is treated as available capacity; committed capacity is not
-  tracked.
+- The disruption analysis endpoint treats capacity as available capacity.
+  Agent recommendations subtract known open-order quantities, but external
+  commitments and time-phased capacity are not represented.
 - Product compatibility is matched by product name, not a separate products
   table.
 - Analysis is single-period; it does not model time-phased inventory or
@@ -328,6 +365,7 @@ backend/
 │   ├── models.py      # Supplier, SupplierProduct, Inventory, Order, analysis history
 │   ├── schemas.py     # Pydantic request/response schemas
 │   ├── dependencies.py # Shared database-session dependency
+│   ├── agents/        # Read-only agent engine, API, and audit models
 │   ├── database/
 │   │   ├── __init__.py
 │   │   └── config.py  # Engine, session factory, Base, init_db, migrations
@@ -345,7 +383,8 @@ backend/
 │   ├── conftest.py    # Database and seeding fixtures
 │   ├── test_health.py # Existing endpoint and seeding tests
 │   ├── test_disruptions.py # Disruption analysis tests
-│   └── test_management_api.py # CRUD, inventory, order, and history API tests
+│   ├── test_management_api.py # CRUD, inventory, order, and history API tests
+│   └── test_agent_api.py # Agent safety, persistence, and non-mutation tests
 └── data/              # SQLite database directory (created automatically)
 ```
 
