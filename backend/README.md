@@ -71,6 +71,7 @@ The API will be available at `http://127.0.0.1:8000` (interactive docs at `/docs
 | `GET` | `/api/v1/agent/reports/{report_id}` | Get one complete agent report |
 | `GET` | `/api/v1/agent/decisions` | List pending-review recommendations (`limit` 1-500; default 50; supports `offset`) |
 | `GET` | `/api/v1/agent/decisions/{decision_id}` | Get one recommendation decision |
+| `GET` | `/api/v1/agent/plans` | List stored recovery plans (`limit` 1-500; default 50; supports `offset`) |
 | `GET` | `/api/v1/agent/plans/{plan_id}` | Get one pending-review recovery plan |
 
 Supplier codes are unique when provided. Supplier creation and updates accept

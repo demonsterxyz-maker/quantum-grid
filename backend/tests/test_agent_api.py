@@ -14,6 +14,79 @@ client = TestClient(app)
 AGENT_URL = "/api/v1/agent"
 
 
+@pytest.fixture
+def isolated_plan_api():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from backend.app.database.config import init_db
+    from backend.app.dependencies import get_db
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield TestClient(app), session_factory
+    finally:
+        if previous_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous_override
+        engine.dispose()
+
+
+def _persist_test_plan(db_session, outcome: str, cost: float):
+    from backend.app.agents.persistence import AgentPersistence
+    from backend.app.agents.schemas import AgentPlanDraft, AgentReportDraft
+
+    plan = AgentPlanDraft(
+        status="pending_review",
+        proposed_actions=[],
+        risk_ids=[],
+        estimated_total_cost=cost,
+        cost_estimate_complete=True,
+        expected_outcomes=[outcome],
+        notes=["Read-only test plan."],
+        permitted_actions="none",
+        authorization_gate="disabled",
+    )
+    report = AgentReportDraft(
+        status="pending_review",
+        mode="deterministic_rule_based",
+        permitted_actions="none",
+        authorization_gate="disabled",
+        execution_enabled=False,
+        risks=[],
+        affected_suppliers=[],
+        affected_products=[],
+        affected_orders=[],
+        investigations=[],
+        reasoning=["Test report."],
+        decisions=[],
+        plans=[plan],
+    )
+    return AgentPersistence(db_session).create_report(report).plans[0]
+
+
 def test_agent_status_disables_execution():
     response = client.get(f"{AGENT_URL}/status")
 
@@ -24,6 +97,115 @@ def test_agent_status_disables_execution():
     assert data["execution_enabled"] is False
     assert data["permitted_actions"] == "none"
     assert data["authorization_gate"] == "disabled"
+
+
+def test_list_agent_plans_returns_empty_and_validates_pagination(
+    isolated_plan_api,
+):
+    isolated_client, _ = isolated_plan_api
+
+    response = isolated_client.get(f"{AGENT_URL}/plans")
+    assert response.status_code == 200
+    assert response.json() == {
+        "count": 0,
+        "limit": 50,
+        "offset": 0,
+        "plans": [],
+    }
+
+    assert isolated_client.get(
+        f"{AGENT_URL}/plans?limit=0"
+    ).status_code == 422
+    assert isolated_client.get(
+        f"{AGENT_URL}/plans?limit=501"
+    ).status_code == 422
+    assert isolated_client.get(
+        f"{AGENT_URL}/plans?offset=-1"
+    ).status_code == 422
+
+
+def test_list_agent_plans_paginates_newest_first_without_mutation(
+    isolated_plan_api,
+):
+    from backend.app.agents.models import (
+        AgentAnalysisReport,
+        AgentDecisionRecord,
+        AgentRecoveryPlanRecord,
+    )
+
+    isolated_client, session_factory = isolated_plan_api
+    with session_factory() as db_session:
+        stored_plans = [
+            _persist_test_plan(db_session, f"outcome-{index}", float(index))
+            for index in range(1, 4)
+        ]
+
+    def database_snapshot():
+        with session_factory() as db_session:
+            plan_rows = (
+                db_session.query(AgentRecoveryPlanRecord)
+                .order_by(AgentRecoveryPlanRecord.id)
+                .all()
+            )
+            return (
+                db_session.query(AgentAnalysisReport).count(),
+                db_session.query(AgentDecisionRecord).count(),
+                [
+                    (
+                        row.id,
+                        row.report_id,
+                        row.created_at,
+                        row.status,
+                        row.plan_json,
+                    )
+                    for row in plan_rows
+                ],
+            )
+
+    before = database_snapshot()
+    newest_first = sorted(
+        stored_plans,
+        key=lambda plan: (plan.created_at, plan.id),
+        reverse=True,
+    )
+    first_page = isolated_client.get(
+        f"{AGENT_URL}/plans?limit=2&offset=0"
+    )
+    assert first_page.status_code == 200
+    first_page_data = first_page.json()
+    assert first_page_data["count"] == 3
+    assert first_page_data["limit"] == 2
+    assert first_page_data["offset"] == 0
+    assert [
+        plan["id"] for plan in first_page_data["plans"]
+    ] == [plan.id for plan in newest_first[:2]]
+
+    second_page = isolated_client.get(
+        f"{AGENT_URL}/plans?limit=2&offset=2"
+    )
+    assert second_page.status_code == 200
+    second_page_data = second_page.json()
+    assert second_page_data["count"] == 3
+    assert second_page_data["limit"] == 2
+    assert second_page_data["offset"] == 2
+    assert [
+        plan["id"] for plan in second_page_data["plans"]
+    ] == [newest_first[2].id]
+
+    for saved_plan, returned_plan in zip(
+        newest_first,
+        first_page_data["plans"] + second_page_data["plans"],
+    ):
+        assert returned_plan == saved_plan.model_dump(mode="json")
+        assert returned_plan["permitted_actions"] == "none"
+        assert returned_plan["authorization_gate"] == "disabled"
+
+    individual = isolated_client.get(
+        f"{AGENT_URL}/plans/{newest_first[0].id}"
+    )
+    assert individual.status_code == 200
+    assert individual.json() == first_page_data["plans"][0]
+    assert database_snapshot() == before
 
 
 def test_agent_analyze_rejects_malformed_request_body():

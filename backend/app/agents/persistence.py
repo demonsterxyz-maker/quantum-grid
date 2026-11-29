@@ -20,6 +20,7 @@ from .schemas import (
     AgentDecisionPage,
     AgentDecisionResponse,
     AgentPlanDraft,
+    AgentPlanPage,
     AgentPlanResponse,
     AgentReportDraft,
     AgentReportPage,
@@ -239,6 +240,31 @@ class AgentPersistence:
         )
         if record is None:
             return None
+        return self._plan_response(record)
+
+    def list_plans(self, limit: int, offset: int) -> AgentPlanPage:
+        query = self.db.query(AgentRecoveryPlanRecord)
+        count = query.count()
+        records = (
+            query.order_by(
+                AgentRecoveryPlanRecord.created_at.desc(),
+                AgentRecoveryPlanRecord.id.desc(),
+            )
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return AgentPlanPage(
+            count=count,
+            limit=limit,
+            offset=offset,
+            plans=[self._plan_response(record) for record in records],
+        )
+
+    @staticmethod
+    def _plan_response(
+        record: AgentRecoveryPlanRecord,
+    ) -> AgentPlanResponse:
         body = AgentPlanDraft.model_validate_json(record.plan_json)
         return AgentPlanResponse(
             id=record.id,

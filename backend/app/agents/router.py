@@ -13,6 +13,7 @@ from .schemas import (
     AgentAnalysisReportResponse,
     AgentDecisionPage,
     AgentDecisionResponse,
+    AgentPlanPage,
     AgentPlanResponse,
     AgentReportPage,
     AgentStatusResponse,
@@ -117,6 +118,19 @@ def get_agent_decision(
     if decision is None:
         raise HTTPException(status_code=404, detail="Agent decision not found.")
     return decision
+
+
+@router.get(
+    "/plans",
+    response_model=AgentPlanPage,
+)
+def list_agent_plans(
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> AgentPlanPage:
+    """List stored recovery plans with pagination."""
+    return AgentPersistence(db).list_plans(limit=limit, offset=offset)
 
 
 @router.get(

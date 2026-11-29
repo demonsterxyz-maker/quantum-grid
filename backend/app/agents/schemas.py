@@ -208,3 +208,12 @@ class AgentDecisionPage(BaseModel):
     limit: int
     offset: int
     decisions: List[AgentDecisionResponse]
+
+
+class AgentPlanPage(BaseModel):
+    """Paginated recovery-plan response."""
+
+    count: int
+    limit: int
+    offset: int
+    plans: List[AgentPlanResponse]
