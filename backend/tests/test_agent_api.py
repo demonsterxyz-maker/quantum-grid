@@ -212,6 +212,11 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
             )
             == 12
         )
+        assert all(
+            allocation["feasibility_status"] == "unknown"
+            for allocation in order_breakdown["alternative_allocations"]
+        )
+        assert order_breakdown["unknown_feasibility_quantity"] == 12
 
         assert report["decisions"]
         decision = report["decisions"][0]

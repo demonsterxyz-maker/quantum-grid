@@ -6,7 +6,7 @@ and alternatives are ranked with an explicit, auditable weighted score.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import func, or_
@@ -62,15 +62,27 @@ class DisruptionAnalysisService:
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
-    def analyze(self, supplier_id: str) -> DisruptionAnalysisResponse:
+    def analyze(
+        self,
+        supplier_id: str,
+        analysis_timestamp: Optional[datetime] = None,
+    ) -> DisruptionAnalysisResponse:
         """Run a full disruption analysis for one supplier."""
+        analysis_timestamp = self._normalize_datetime(
+            analysis_timestamp or datetime.now(timezone.utc)
+        )
         supplier = self._resolve_supplier(supplier_id)
         orders = self._get_affected_orders(supplier.id)
         affected_products = self._aggregate_demand(orders)
         coverage = self._build_inventory_coverage(affected_products)
         rankings = self._build_rankings(supplier.id, coverage)
         alternatives = self._build_alternative_suppliers(coverage, rankings)
-        plan = self._build_recovery_plan(coverage, rankings, orders)
+        plan = self._build_recovery_plan(
+            coverage,
+            rankings,
+            orders,
+            analysis_timestamp,
+        )
         warnings = self._build_warnings(supplier, orders, coverage, rankings)
 
         return DisruptionAnalysisResponse(
@@ -106,7 +118,7 @@ class DisruptionAnalysisService:
             alternative_rankings=rankings,
             recommended_recovery_plan=plan,
             risks_and_warnings=warnings,
-            analysis_timestamp=datetime.now(timezone.utc),
+            analysis_timestamp=analysis_timestamp,
         )
 
     # ------------------------------------------------------------------
@@ -175,6 +187,59 @@ class DisruptionAnalysisService:
     def _recovery_quantity(order: Order) -> int:
         """Treat invalid nonpositive legacy quantities as zero demand."""
         return max(0, order.quantity or 0)
+
+    @staticmethod
+    def _normalize_datetime(value: datetime) -> datetime:
+        """Normalize aware and naive datetimes to UTC."""
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @classmethod
+    def _delivery_feasibility(
+        cls,
+        order: Order,
+        lead_time: Optional[int],
+        analysis_timestamp: datetime,
+    ) -> Tuple[str, Optional[datetime], str]:
+        """Classify estimated on-time delivery without making a guarantee."""
+        if order.due_date is None:
+            return (
+                "unknown",
+                None,
+                "The order due date is missing.",
+            )
+        due_date = cls._normalize_datetime(order.due_date)
+        timestamp = cls._normalize_datetime(analysis_timestamp)
+        if due_date < timestamp:
+            estimated_arrival = (
+                timestamp + timedelta(days=lead_time)
+                if lead_time is not None and lead_time >= 0
+                else None
+            )
+            return (
+                "infeasible",
+                estimated_arrival,
+                "The order is already overdue at analysis time.",
+            )
+        if lead_time is None or lead_time < 0:
+            return (
+                "unknown",
+                None,
+                "The supplier lead time is missing or invalid.",
+            )
+        estimated_arrival = timestamp + timedelta(days=lead_time)
+        if estimated_arrival <= due_date:
+            return (
+                "feasible",
+                estimated_arrival,
+                "Estimated arrival is on or before the order due date.",
+            )
+        return (
+            "infeasible",
+            estimated_arrival,
+            "Estimated arrival is after the order due date.",
+        )
 
     def _build_inventory_coverage(
         self, affected_products: List[AffectedProduct]
@@ -537,6 +602,7 @@ class DisruptionAnalysisService:
         coverage: List[InventoryCoverage],
         rankings: List[ProductRanking],
         orders: List[Order],
+        analysis_timestamp: datetime,
     ) -> RecoveryPlan:
         """Allocate shared stock and supplier capacity to individual orders."""
         if not coverage:
@@ -545,6 +611,10 @@ class DisruptionAnalysisService:
                 summary="No open customer orders depend on this supplier.",
                 allocations=[],
                 order_allocations=[],
+                analysis_timestamp=analysis_timestamp,
+                on_time_allocated_quantity=0,
+                late_allocated_quantity=0,
+                unknown_feasibility_quantity=0,
                 total_estimated_cost=0.0,
                 cost_estimate_complete=True,
                 uncovered_shortages=[],
@@ -572,6 +642,9 @@ class DisruptionAnalysisService:
 
         order_allocations: List[OrderRecoveryBreakdown] = []
         allocated_by_supplier_product: Dict[Tuple[str, int], int] = {}
+        allocated_status_by_supplier_product: Dict[
+            Tuple[str, int, str], int
+        ] = {}
         unresolved_by_product: Dict[str, int] = {}
 
         for order in sorted(orders, key=self._order_allocation_sort_key):
@@ -581,6 +654,9 @@ class DisruptionAnalysisService:
             remaining_inventory[order.product_name] = stock - inventory_quantity
             order_remaining = order_quantity - inventory_quantity
             alternative_allocations: List[OrderSupplierAllocation] = []
+            on_time_allocated_quantity = 0
+            late_allocated_quantity = 0
+            unknown_feasibility_quantity = 0
             ranking = rankings_by_product.get(order.product_name)
             candidates = ranking.candidates if ranking is not None else []
 
@@ -603,6 +679,13 @@ class DisruptionAnalysisService:
                 )
                 if quantity <= 0:
                     continue
+                feasibility_status, estimated_arrival, feasibility_reason = (
+                    self._delivery_feasibility(
+                        order,
+                        candidate.lead_time,
+                        analysis_timestamp,
+                    )
+                )
                 alternative_allocations.append(
                     OrderSupplierAllocation(
                         supplier_id=candidate.supplier_id,
@@ -611,8 +694,26 @@ class DisruptionAnalysisService:
                         quantity=quantity,
                         unit_price=candidate.unit_price,
                         lead_time=candidate.lead_time,
+                        feasibility_status=feasibility_status,
+                        estimated_arrival_date=estimated_arrival,
+                        feasibility_reason=feasibility_reason,
                     )
                 )
+                status_key = (
+                    order.product_name,
+                    candidate.supplier_id,
+                    feasibility_status,
+                )
+                allocated_status_by_supplier_product[status_key] = (
+                    allocated_status_by_supplier_product.get(status_key, 0)
+                    + quantity
+                )
+                if feasibility_status == "feasible":
+                    on_time_allocated_quantity += quantity
+                elif feasibility_status == "infeasible":
+                    late_allocated_quantity += quantity
+                else:
+                    unknown_feasibility_quantity += quantity
                 remaining_capacity[candidate.supplier_id] = (
                     supplier_capacity - quantity
                 )
@@ -640,6 +741,9 @@ class DisruptionAnalysisService:
                     inventory_covered_quantity=inventory_quantity,
                     alternative_allocations=alternative_allocations,
                     unresolved_quantity=order_remaining,
+                    on_time_allocated_quantity=on_time_allocated_quantity,
+                    late_allocated_quantity=late_allocated_quantity,
+                    unknown_feasibility_quantity=unknown_feasibility_quantity,
                 )
             )
 
@@ -666,6 +770,18 @@ class DisruptionAnalysisService:
                         unit_price=candidate.unit_price,
                         lead_time=candidate.lead_time,
                         estimated_cost=estimated_cost,
+                        on_time_allocated_quantity=allocated_status_by_supplier_product.get(
+                            (ranking.product_name, candidate.supplier_id, "feasible"),
+                            0,
+                        ),
+                        late_allocated_quantity=allocated_status_by_supplier_product.get(
+                            (ranking.product_name, candidate.supplier_id, "infeasible"),
+                            0,
+                        ),
+                        unknown_feasibility_quantity=allocated_status_by_supplier_product.get(
+                            (ranking.product_name, candidate.supplier_id, "unknown"),
+                            0,
+                        ),
                     )
                 )
 
@@ -708,6 +824,18 @@ class DisruptionAnalysisService:
             if cost_estimate_complete
             else None
         )
+        on_time_allocated_quantity = sum(
+            detail.on_time_allocated_quantity
+            for detail in order_allocations
+        )
+        late_allocated_quantity = sum(
+            detail.late_allocated_quantity
+            for detail in order_allocations
+        )
+        unknown_feasibility_quantity = sum(
+            detail.unknown_feasibility_quantity
+            for detail in order_allocations
+        )
 
         if not active_shortages and not any(
             self._recovery_quantity(order) > 0 for order in orders
@@ -717,6 +845,10 @@ class DisruptionAnalysisService:
                 summary="No positive-quantity affected orders require recovery.",
                 allocations=[],
                 order_allocations=order_allocations,
+                analysis_timestamp=analysis_timestamp,
+                on_time_allocated_quantity=0,
+                late_allocated_quantity=0,
+                unknown_feasibility_quantity=0,
                 total_estimated_cost=0.0,
                 cost_estimate_complete=True,
                 uncovered_shortages=[],
@@ -729,6 +861,10 @@ class DisruptionAnalysisService:
                 summary="Available inventory covers all affected demand.",
                 allocations=[],
                 order_allocations=order_allocations,
+                analysis_timestamp=analysis_timestamp,
+                on_time_allocated_quantity=0,
+                late_allocated_quantity=0,
+                unknown_feasibility_quantity=0,
                 total_estimated_cost=0.0,
                 cost_estimate_complete=True,
                 uncovered_shortages=[],
@@ -793,6 +929,10 @@ class DisruptionAnalysisService:
             summary=summary,
             allocations=allocations,
             order_allocations=order_allocations,
+            analysis_timestamp=analysis_timestamp,
+            on_time_allocated_quantity=on_time_allocated_quantity,
+            late_allocated_quantity=late_allocated_quantity,
+            unknown_feasibility_quantity=unknown_feasibility_quantity,
             total_estimated_cost=total_cost,
             cost_estimate_complete=cost_estimate_complete,
             uncovered_shortages=uncovered,

@@ -195,6 +195,9 @@ class RecoveryAllocation(BaseModel):
     unit_price: Optional[float] = None
     lead_time: Optional[int] = None
     estimated_cost: Optional[float] = None
+    on_time_allocated_quantity: int = 0
+    late_allocated_quantity: int = 0
+    unknown_feasibility_quantity: int = 0
 
 
 class OrderSupplierAllocation(BaseModel):
@@ -206,6 +209,9 @@ class OrderSupplierAllocation(BaseModel):
     quantity: int
     unit_price: Optional[float] = None
     lead_time: Optional[int] = None
+    feasibility_status: Literal["feasible", "infeasible", "unknown"] = "unknown"
+    estimated_arrival_date: Optional[datetime] = None
+    feasibility_reason: str = "Delivery feasibility is unknown."
 
 
 class OrderRecoveryBreakdown(BaseModel):
@@ -221,6 +227,9 @@ class OrderRecoveryBreakdown(BaseModel):
         default_factory=list
     )
     unresolved_quantity: int
+    on_time_allocated_quantity: int = 0
+    late_allocated_quantity: int = 0
+    unknown_feasibility_quantity: int = 0
 
 
 class UncoveredShortage(BaseModel):
@@ -246,6 +255,10 @@ class RecoveryPlan(BaseModel):
     order_allocations: List[OrderRecoveryBreakdown] = Field(
         default_factory=list
     )
+    analysis_timestamp: Optional[datetime] = None
+    on_time_allocated_quantity: int = 0
+    late_allocated_quantity: int = 0
+    unknown_feasibility_quantity: int = 0
     total_estimated_cost: Optional[float]
     cost_estimate_complete: Optional[bool] = None
     uncovered_shortages: List[UncoveredShortage]

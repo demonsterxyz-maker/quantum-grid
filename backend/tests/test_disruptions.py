@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.main import app
 from backend.app.models import Inventory, Order, Supplier, SupplierProduct
+from backend.app.services.disruption_service import DisruptionAnalysisService
 
 client = TestClient(app)
 ANALYZE_URL = "/api/v1/disruptions/analyze"
@@ -962,6 +963,246 @@ def test_nonpositive_legacy_order_quantities_are_zeroed_for_recovery(
         cleanup(
             db_session,
             supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+@pytest.mark.parametrize(
+    ("due_date", "lead_time", "expected_status"),
+    [
+        (datetime(2026, 1, 13, tzinfo=timezone.utc), 2, "feasible"),
+        (datetime(2026, 1, 12, 12, tzinfo=timezone.utc), 2, "feasible"),
+        (datetime(2026, 1, 11, tzinfo=timezone.utc), 2, "infeasible"),
+        (datetime(2026, 1, 1, tzinfo=timezone.utc), 0, "infeasible"),
+        (None, 2, "unknown"),
+        (datetime(2026, 1, 20, tzinfo=timezone.utc), None, "unknown"),
+        (datetime(2026, 1, 10, 12, tzinfo=timezone.utc), 0, "feasible"),
+    ],
+)
+def test_delivery_feasibility_boundaries(
+    due_date,
+    lead_time,
+    expected_status,
+):
+    timestamp = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+    order = Order(
+        product_name="Feasibility Product",
+        quantity=1,
+        due_date=due_date,
+        status="pending",
+    )
+    status, arrival, reason = DisruptionAnalysisService._delivery_feasibility(
+        order,
+        lead_time,
+        timestamp,
+    )
+    assert status == expected_status
+    assert reason
+    if lead_time is not None and lead_time >= 0 and due_date is not None:
+        assert arrival is not None
+    if status == "unknown":
+        assert arrival is None
+
+
+def test_overdue_order_with_missing_lead_time_is_infeasible():
+    timestamp = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+    order = Order(
+        product_name="Overdue Missing Lead Time",
+        quantity=1,
+        due_date=datetime(2026, 1, 9, 12, 0, tzinfo=timezone.utc),
+        status="pending",
+    )
+
+    status, arrival, reason = DisruptionAnalysisService._delivery_feasibility(
+        order,
+        lead_time=None,
+        analysis_timestamp=timestamp,
+    )
+
+    assert status == "infeasible"
+    assert arrival is None
+    assert reason == "The order is already overdue at analysis time."
+
+
+def test_delivery_feasibility_normalizes_naive_and_aware_datetimes():
+    timestamp = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+
+    naive_order = Order(
+        product_name="Timezone Naive",
+        quantity=1,
+        due_date=datetime(2026, 1, 12, 12, 0),
+        status="pending",
+    )
+    aware_order = Order(
+        product_name="Timezone Aware",
+        quantity=1,
+        due_date=datetime(
+            2026,
+            1,
+            12,
+            17,
+            0,
+            tzinfo=timezone(timedelta(hours=5)),
+        ),
+        status="pending",
+    )
+
+    for order in (naive_order, aware_order):
+        status, arrival, _ = DisruptionAnalysisService._delivery_feasibility(
+            order,
+            lead_time=2,
+            analysis_timestamp=timestamp,
+        )
+        assert status == "feasible"
+        assert arrival == datetime(2026, 1, 12, 12, 0, tzinfo=timezone.utc)
+
+
+def test_mixed_delivery_feasibility_reconciles_quantities(db_session):
+    product = "Mixed Delivery Feasibility Product"
+    primary = create_supplier(
+        db_session,
+        "SUP-T26-PRIMARY",
+        "Mixed Feasibility Primary",
+    )
+    fast = create_supplier(
+        db_session,
+        "SUP-T26-FAST",
+        "Fast Supplier",
+        capacity=2,
+        unit_price=5,
+        lead_time=0,
+    )
+    slow = create_supplier(
+        db_session,
+        "SUP-T26-SLOW",
+        "Slow Supplier",
+        capacity=4,
+        unit_price=6,
+        lead_time=5,
+    )
+    timestamp = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    feasible_order = Order(
+        product_name=product,
+        quantity=2,
+        priority="urgent",
+        due_date=timestamp + timedelta(days=1),
+        status="pending",
+        supplier_id=primary.id,
+    )
+    late_order = Order(
+        product_name=product,
+        quantity=2,
+        priority="high",
+        due_date=timestamp + timedelta(days=1),
+        status="pending",
+        supplier_id=primary.id,
+    )
+    unknown_order = Order(
+        product_name=product,
+        quantity=2,
+        priority="normal",
+        due_date=None,
+        status="pending",
+        supplier_id=primary.id,
+    )
+    db_session.add_all(
+        [
+            SupplierProduct(supplier_id=fast.id, product_name=product),
+            SupplierProduct(supplier_id=slow.id, product_name=product),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+            feasible_order,
+            late_order,
+            unknown_order,
+        ]
+    )
+    db_session.commit()
+    try:
+        service = DisruptionAnalysisService(db_session)
+        analysis = service.analyze(
+            "SUP-T26-PRIMARY",
+            analysis_timestamp=timestamp,
+        )
+        plan = analysis.recommended_recovery_plan
+        details = plan.order_allocations
+        assert plan.analysis_timestamp == timestamp
+
+        feasible_detail = next(
+            detail
+            for detail in details
+            if detail.order_id == feasible_order.id
+        )
+        assert sum(
+            allocation.quantity
+            for allocation in feasible_detail.alternative_allocations
+        ) >= 1
+        assert feasible_detail.on_time_allocated_quantity >= 1
+        assert all(
+            allocation.feasibility_status in {"feasible", "infeasible"}
+            for allocation in feasible_detail.alternative_allocations
+        )
+
+        late_detail = next(
+            detail
+            for detail in details
+            if detail.order_id == late_order.id
+        )
+        assert late_detail.late_allocated_quantity >= 1
+        assert all(
+            allocation.feasibility_status == "infeasible"
+            for allocation in late_detail.alternative_allocations
+        )
+
+        unknown_detail = next(
+            detail
+            for detail in details
+            if detail.order_id == unknown_order.id
+        )
+        assert unknown_detail.unknown_feasibility_quantity >= 1
+        assert all(
+            allocation.feasibility_status == "unknown"
+            for allocation in unknown_detail.alternative_allocations
+        )
+
+        allocated_total = sum(
+            allocation.quantity
+            for detail in details
+            for allocation in detail.alternative_allocations
+        )
+        aggregate_feasibility = (
+            plan.on_time_allocated_quantity
+            + plan.late_allocated_quantity
+            + plan.unknown_feasibility_quantity
+        )
+        assert aggregate_feasibility == allocated_total
+        assert sum(
+            detail.inventory_covered_quantity
+            + sum(
+                allocation.quantity
+                for allocation in detail.alternative_allocations
+            )
+            + detail.unresolved_quantity
+            for detail in details
+        ) == (
+            feasible_order.quantity
+            + late_order.quantity
+            + unknown_order.quantity
+        )
+
+        for allocation in plan.allocations:
+            assert (
+                allocation.on_time_allocated_quantity
+                + allocation.late_allocated_quantity
+                + allocation.unknown_feasibility_quantity
+                == allocation.quantity
+            )
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, fast.id, slow.id],
             product_names=[product],
         )
 

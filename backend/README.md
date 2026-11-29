@@ -360,8 +360,21 @@ and `uncovered_shortages` remain available and aggregate these order details.
 Nonpositive quantities found in legacy order records are treated as zero for
 recovery allocation and reported in `risks_and_warnings`; `affected_orders`
 continues to show the stored quantity.
-Lead time is reported as supplier data only; this version does not assess
-whether an alternative can meet an order's due date.
+Each alternative-supplier allocation includes
+`feasibility_status`, `estimated_arrival_date`, and `feasibility_reason`.
+`feasible` means that calendar-day lead time estimates arrival at or before
+the due date; `infeasible` means the arrival is late or the order is already
+overdue; `unknown` means the due date or lead time is missing or invalid.
+Naive datetimes are treated as UTC and aware datetimes are converted to UTC.
+One analysis timestamp is reused for all calculations. Lead time is interpreted
+as calendar days, and estimated arrivals are feasibility estimates, not
+guaranteed delivery dates.
+
+Recovery plans distinguish total alternative allocation from
+`on_time_allocated_quantity`, `late_allocated_quantity`, and
+`unknown_feasibility_quantity`. These quantities are additive views of the
+allocated recovery; inventory coverage remains separate and unresolved
+quantities are not counted as on-time recovery.
 
 ### Data model additions
 

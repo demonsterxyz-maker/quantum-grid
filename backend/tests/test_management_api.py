@@ -566,6 +566,20 @@ def test_disruption_analysis_is_non_destructive_and_saved(db_session):
     assert detail.json()["analysis"]["disrupted_supplier"]["supplier_code"] == (
         "SUP-002"
     )
+    saved_plan = detail.json()["analysis"]["recommended_recovery_plan"]
+    assert saved_plan["analysis_timestamp"] == (
+        detail.json()["analysis"]["analysis_timestamp"]
+    )
+    assert isinstance(saved_plan["on_time_allocated_quantity"], int)
+    assert isinstance(saved_plan["late_allocated_quantity"], int)
+    assert isinstance(saved_plan["unknown_feasibility_quantity"], int)
+    for order_detail in saved_plan["order_allocations"]:
+        for allocation in order_detail["alternative_allocations"]:
+            assert allocation["feasibility_status"] in {
+                "feasible",
+                "infeasible",
+                "unknown",
+            }
 
     limited = client.get("/api/v1/disruptions/history?limit=1")
     assert limited.status_code == 200
@@ -597,18 +611,89 @@ def test_legacy_disruption_history_without_order_allocations(db_session):
     )
     legacy_snapshot = json.loads(record.analysis_json)
     legacy_snapshot["recommended_recovery_plan"].pop("order_allocations")
+    recommended_plan = legacy_snapshot["recommended_recovery_plan"]
+    recommended_plan.pop("analysis_timestamp", None)
+    recommended_plan.pop("on_time_allocated_quantity", None)
+    recommended_plan.pop("late_allocated_quantity", None)
+    recommended_plan.pop("unknown_feasibility_quantity", None)
     record.analysis_json = json.dumps(legacy_snapshot)
     db_session.commit()
 
     try:
         detail = client.get(f"/api/v1/disruptions/history/{record_id}")
         assert detail.status_code == 200
-        assert (
-            detail.json()["analysis"]["recommended_recovery_plan"][
-                "order_allocations"
-            ]
-            == []
-        )
+        plan = detail.json()["analysis"]["recommended_recovery_plan"]
+        assert plan["order_allocations"] == []
+        assert plan["analysis_timestamp"] is None
+        assert plan["on_time_allocated_quantity"] == 0
+        assert plan["late_allocated_quantity"] == 0
+        assert plan["unknown_feasibility_quantity"] == 0
+    finally:
+        db_session.query(DisruptionAnalysisRecord).filter(
+            DisruptionAnalysisRecord.id == record_id
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+def test_legacy_disruption_history_without_feasibility_fields(db_session):
+    response = client.post(
+        "/api/v1/disruptions/analyze",
+        json={"supplier_id": "SUP-002"},
+    )
+    assert response.status_code == 200
+    saved = next(
+        entry
+        for entry in client.get("/api/v1/disruptions/history").json()
+        if entry["analysis"]["analysis_timestamp"]
+        == response.json()["analysis_timestamp"]
+    )
+    record_id = saved["id"]
+    record = (
+        db_session.query(DisruptionAnalysisRecord)
+        .filter(DisruptionAnalysisRecord.id == record_id)
+        .one()
+    )
+    legacy_snapshot = json.loads(record.analysis_json)
+    plan = legacy_snapshot["recommended_recovery_plan"]
+    plan.pop("analysis_timestamp", None)
+    plan.pop("on_time_allocated_quantity", None)
+    plan.pop("late_allocated_quantity", None)
+    plan.pop("unknown_feasibility_quantity", None)
+    for allocation in plan.get("allocations", []):
+        allocation.pop("on_time_allocated_quantity", None)
+        allocation.pop("late_allocated_quantity", None)
+        allocation.pop("unknown_feasibility_quantity", None)
+    for detail in plan.get("order_allocations", []):
+        detail.pop("on_time_allocated_quantity", None)
+        detail.pop("late_allocated_quantity", None)
+        detail.pop("unknown_feasibility_quantity", None)
+        for allocation in detail.get("alternative_allocations", []):
+            allocation.pop("feasibility_status", None)
+            allocation.pop("estimated_arrival_date", None)
+            allocation.pop("feasibility_reason", None)
+    record.analysis_json = json.dumps(legacy_snapshot)
+    db_session.commit()
+
+    try:
+        detail = client.get(f"/api/v1/disruptions/history/{record_id}")
+        assert detail.status_code == 200
+        plan = detail.json()["analysis"]["recommended_recovery_plan"]
+        assert plan["analysis_timestamp"] is None
+        assert plan["on_time_allocated_quantity"] == 0
+        assert plan["late_allocated_quantity"] == 0
+        assert plan["unknown_feasibility_quantity"] == 0
+        for allocation in plan["allocations"]:
+            assert allocation["on_time_allocated_quantity"] == 0
+            assert allocation["late_allocated_quantity"] == 0
+            assert allocation["unknown_feasibility_quantity"] == 0
+        for order_detail in plan["order_allocations"]:
+            assert order_detail["on_time_allocated_quantity"] == 0
+            assert order_detail["late_allocated_quantity"] == 0
+            assert order_detail["unknown_feasibility_quantity"] == 0
+            for allocation in order_detail["alternative_allocations"]:
+                assert allocation["feasibility_status"] == "unknown"
+                assert allocation["estimated_arrival_date"] is None
+                assert allocation["feasibility_reason"]
     finally:
         db_session.query(DisruptionAnalysisRecord).filter(
             DisruptionAnalysisRecord.id == record_id
