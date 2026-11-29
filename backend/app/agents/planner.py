@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from ..models import Order
 from ..schemas import RankedAlternative
@@ -113,11 +113,7 @@ class AgentRecoveryPlanner:
                     break
                 available_capacity = remaining_capacity.get(candidate.supplier_id)
                 if available_capacity is None:
-                    available_capacity = max(
-                        0,
-                        candidate.capacity
-                        - committed_capacity.get(candidate.supplier_id, 0),
-                    )
+                    available_capacity = max(0, candidate.capacity)
                     remaining_capacity[candidate.supplier_id] = (
                         available_capacity
                     )
@@ -163,15 +159,33 @@ class AgentRecoveryPlanner:
                             "score_breakdown": (
                                 candidate.score_breakdown.model_dump()
                             ),
+                            "capacity_basis": "gross_declared_capacity",
+                            "gross_declared_capacity": candidate.capacity,
                             "estimated_capacity_before_plan": candidate.capacity,
                             "known_open_order_commitments": (
                                 committed_capacity.get(candidate.supplier_id, 0)
+                            ),
+                            "commitment_basis": (
+                                "known open orders in the agent monitor snapshot"
+                            ),
+                            "capacity_interpretation": (
+                                "Gross declared planning capacity; known "
+                                "commitments are informational and not deducted."
+                            ),
+                            "recommended_allocation": quantity,
+                            "residual_gross_capacity": (
+                                remaining_capacity[candidate.supplier_id]
                             ),
                             "remaining_after_recommendation": (
                                 remaining_capacity[candidate.supplier_id]
                             ),
                             "analysis_supplier_id": (
                                 need.investigation.supplier.id
+                            ),
+                            **self._delivery_feasibility_evidence(
+                                need,
+                                candidate.supplier_id,
+                                quantity,
                             ),
                         },
                     )
@@ -346,9 +360,10 @@ class AgentRecoveryPlanner:
                 "version has no approval or execution endpoint."
             ),
             (
-                "Known open-order quantities are subtracted from supplier "
-                "capacity; external commitments and time-phased capacity are "
-                "not available in the current data model."
+                "Recommendations use gross declared supplier capacity. Known "
+                "open-order commitments are provided as context and are not "
+                "deducted; gross capacity is not guaranteed uncommitted "
+                "availability."
             ),
         ]
         if any(action.estimated_cost is None for action in source_actions):
@@ -416,6 +431,98 @@ class AgentRecoveryPlanner:
                     )
                 )
         return needs
+
+    @staticmethod
+    def _delivery_feasibility_evidence(
+        need: _RecoveryNeed,
+        candidate_supplier_id: int,
+        action_quantity: int,
+    ) -> Dict[str, Any]:
+        """Reuse matching per-order feasibility from the disruption analysis."""
+        affected_order_ids = set(need.order_ids)
+        allocations: List[Dict[str, Any]] = []
+        remaining_quantity = action_quantity
+        plan = need.investigation.analysis.recommended_recovery_plan
+        for order in plan.order_allocations:
+            if remaining_quantity <= 0:
+                break
+            if (
+                order.product_name != need.product_name
+                or order.order_id not in affected_order_ids
+            ):
+                continue
+            for allocation in order.alternative_allocations:
+                if remaining_quantity <= 0:
+                    break
+                if allocation.supplier_id != candidate_supplier_id:
+                    continue
+                scoped_quantity = min(
+                    allocation.quantity,
+                    remaining_quantity,
+                )
+                if scoped_quantity <= 0:
+                    continue
+                allocations.append(
+                    {
+                        "order_id": order.order_id,
+                        "product_name": order.product_name,
+                        "supplier_id": allocation.supplier_id,
+                        "quantity": scoped_quantity,
+                        "source_allocation_reference": (
+                            f"analysis_supplier={need.investigation.supplier.id};"
+                            f"order={order.order_id};"
+                            f"candidate_supplier={candidate_supplier_id}"
+                        ),
+                        "feasibility_status": allocation.feasibility_status,
+                        "estimated_arrival_date": (
+                            allocation.estimated_arrival_date
+                        ),
+                        "feasibility_reason": allocation.feasibility_reason,
+                    }
+                )
+                remaining_quantity -= scoped_quantity
+
+        quantities = {
+            "feasible": 0,
+            "infeasible": 0,
+            "unknown": 0,
+        }
+        for allocation in allocations:
+            quantities[allocation["feasibility_status"]] += allocation[
+                "quantity"
+            ]
+        assessed_quantity = sum(quantities.values())
+        uncovered_quantity = action_quantity - assessed_quantity
+        return {
+            "feasibility_evidence_source": "disruption_analysis_allocations",
+            "feasibility_evidence_scope": (
+                "matching investigation supplier, product, candidate "
+                "supplier, and affected orders; allocation quantities are "
+                "capped at the proposed action quantity"
+            ),
+            "feasibility_analysis_supplier_id": (
+                need.investigation.supplier.id
+            ),
+            "feasibility_product_name": need.product_name,
+            "feasibility_candidate_supplier_id": candidate_supplier_id,
+            "feasibility_affected_order_ids": list(
+                dict.fromkeys(
+                    allocation["order_id"] for allocation in allocations
+                )
+            ),
+            "feasibility_assessed_quantity": assessed_quantity,
+            "feasibility_uncovered_quantity": uncovered_quantity,
+            "feasibility_uncovered_reason": (
+                "The matching disruption analysis contains no allocation "
+                "evidence for this portion of the recommendation."
+                if uncovered_quantity > 0
+                else None
+            ),
+            "on_time_allocated_quantity": quantities["feasible"],
+            "late_allocated_quantity": quantities["infeasible"],
+            "unknown_feasibility_quantity": quantities["unknown"],
+            "feasibility_allocations": allocations,
+        }
 
     @staticmethod
     def _orders_by_supplier_product(

@@ -156,7 +156,9 @@ class DisruptionAnalysisService:
             .filter(
                 or_(
                     Order.status.is_(None),
-                    Order.status.notin_(EXCLUDED_ORDER_STATUSES),
+                    func.lower(func.trim(Order.status)).notin_(
+                        EXCLUDED_ORDER_STATUSES
+                    ),
                 )
             )
             .order_by(Order.id)
@@ -172,13 +174,16 @@ class DisruptionAnalysisService:
             demand[order.product_name] = (
                 demand.get(order.product_name, 0) + quantity
             )
-            counts[order.product_name] = counts.get(order.product_name, 0) + 1
+            if quantity > 0:
+                counts[order.product_name] = (
+                    counts.get(order.product_name, 0) + 1
+                )
 
         return [
             AffectedProduct(
                 product_name=product_name,
                 demand_quantity=demand[product_name],
-                order_count=counts[product_name],
+                order_count=counts.get(product_name, 0),
             )
             for product_name in sorted(demand)
         ]
@@ -314,7 +319,11 @@ class DisruptionAnalysisService:
     ) -> Tuple[ScoreBreakdown, float]:
         """Compute a 0..100 score with a transparent component breakdown."""
         compatibility = 1.0
-        reliability = _clamp((supplier.reliability_score or 0) / 100.0)
+        reliability = (
+            _clamp(supplier.reliability_score / 100.0)
+            if supplier.reliability_score is not None
+            else None
+        )
         capacity = (
             _clamp((supplier.capacity or 0) / shortage_quantity)
             if shortage_quantity > 0
@@ -349,7 +358,7 @@ class DisruptionAnalysisService:
     def _compose_score(
         compatibility: float,
         capacity: float,
-        reliability: float,
+        reliability: Optional[float],
         unit_price: Optional[float],
         lead_time: Optional[float],
     ) -> Tuple[ScoreBreakdown, float]:
@@ -376,7 +385,11 @@ class DisruptionAnalysisService:
         breakdown = ScoreBreakdown(
             product_compatibility=round(compatibility, 4),
             capacity=round(capacity, 4),
-            reliability=round(reliability, 4),
+            reliability=(
+                round(reliability, 4)
+                if reliability is not None
+                else None
+            ),
             unit_price=(
                 round(unit_price, 4) if unit_price is not None else None
             ),
@@ -430,6 +443,7 @@ class DisruptionAnalysisService:
             scored.sort(
                 key=lambda entry: (
                     -entry[2],
+                    entry[0].reliability_score is None,
                     -(entry[0].reliability_score or 0),
                     -(entry[0].capacity or 0),
                     entry[0].unit_price
@@ -503,8 +517,10 @@ class DisruptionAnalysisService:
             representative = product_candidates[compatible_products[0]]
             capacity = representative.capacity
             capacity_score = _clamp(capacity / compatible_shortage)
-            reliability = _clamp(
-                (representative.reliability_score or 0) / 100.0
+            reliability = (
+                _clamp(representative.reliability_score / 100.0)
+                if representative.reliability_score is not None
+                else None
             )
             unit_price_score = self._weighted_product_component(
                 [
@@ -571,6 +587,7 @@ class DisruptionAnalysisService:
         alternatives.sort(
             key=lambda alternative: (
                 -alternative.score,
+                alternative.reliability_score is None,
                 -(alternative.reliability_score or 0),
                 -alternative.capacity,
                 alternative.supplier_code or "",
@@ -608,6 +625,7 @@ class DisruptionAnalysisService:
         if not coverage:
             return RecoveryPlan(
                 status="no_action_required",
+                on_time_coverage_status="not_applicable",
                 summary="No open customer orders depend on this supplier.",
                 allocations=[],
                 order_allocations=[],
@@ -836,12 +854,21 @@ class DisruptionAnalysisService:
             detail.unknown_feasibility_quantity
             for detail in order_allocations
         )
+        if total_shortage <= 0:
+            on_time_coverage_status = "not_applicable"
+        elif on_time_allocated_quantity >= total_shortage:
+            on_time_coverage_status = "fully_on_time"
+        elif on_time_allocated_quantity > 0:
+            on_time_coverage_status = "partially_on_time"
+        else:
+            on_time_coverage_status = "no_on_time"
 
         if not active_shortages and not any(
             self._recovery_quantity(order) > 0 for order in orders
         ):
             return RecoveryPlan(
                 status="no_action_required",
+                on_time_coverage_status=on_time_coverage_status,
                 summary="No positive-quantity affected orders require recovery.",
                 allocations=[],
                 order_allocations=order_allocations,
@@ -858,6 +885,7 @@ class DisruptionAnalysisService:
         if not active_shortages:
             return RecoveryPlan(
                 status="fully_covered_by_inventory",
+                on_time_coverage_status=on_time_coverage_status,
                 summary="Available inventory covers all affected demand.",
                 allocations=[],
                 order_allocations=order_allocations,
@@ -876,8 +904,8 @@ class DisruptionAnalysisService:
         if not uncovered:
             status = "fully_covered"
             summary = (
-                f"All {total_shortage} unit(s) of shortage can be covered by "
-                "ranked alternative suppliers."
+                f"All {total_shortage} shortage unit(s) are physically "
+                "allocated to ranked alternative suppliers."
             )
         elif allocated_quantity > 0:
             status = "partially_covered"
@@ -926,6 +954,7 @@ class DisruptionAnalysisService:
 
         return RecoveryPlan(
             status=status,
+            on_time_coverage_status=on_time_coverage_status,
             summary=summary,
             allocations=allocations,
             order_allocations=order_allocations,
@@ -1060,7 +1089,7 @@ class DisruptionAnalysisService:
         shipped = [
             order
             for order in orders
-            if (order.status or "").lower() == "shipped"
+            if (order.status or "").strip().lower() == "shipped"
         ]
         if shipped:
             warnings.append(
@@ -1070,8 +1099,9 @@ class DisruptionAnalysisService:
 
         if any(item.shortage_quantity > 0 for item in coverage):
             warnings.append(
-                "Supplier capacity is treated as available capacity; existing "
-                "supplier commitments are not tracked in this version."
+                "Disruption allocations use gross declared supplier capacity "
+                "without deducting existing open-order commitments; gross "
+                "capacity is not guaranteed uncommitted availability."
             )
 
         return warnings

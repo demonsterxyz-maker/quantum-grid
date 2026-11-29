@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 from .agents.router import router as agent_router
-from .database.config import get_database_url, get_engine, get_session_local, init_db
+from .database.config import get_engine, get_session_local, init_db
 from .dependencies import get_db
 from .models import Inventory, Order, Supplier  # noqa: F401  # register models
 from .schemas import (
@@ -72,17 +72,17 @@ def root() -> dict:
 
 # Health endpoint
 @app.get("/health")
-def health_check(db: Session = Depends(get_db)) -> dict:
+def health_check() -> dict:
     """Check backend and database health."""
     try:
         with get_engine().connect() as connection:
             connection.execute(sa_text("SELECT 1"))
-    except Exception as e:
+    except SQLAlchemyError:
         return JSONResponse(
             status_code=500,
             content={
                 "status": "unhealthy",
-                "error": str(e),
+                "database": "unavailable",
             },
         )
 
@@ -90,7 +90,6 @@ def health_check(db: Session = Depends(get_db)) -> dict:
         "status": "healthy",
         "backend": "operational",
         "database": "connected",
-        "database_url": get_database_url(),
     }
 
 
@@ -99,8 +98,6 @@ def health_check(db: Session = Depends(get_db)) -> dict:
 def list_suppliers(db: Session = Depends(get_db)) -> dict:
     """List all suppliers."""
     service = SupplierService(db)
-    # Seed if empty (idempotent)
-    service.seed_if_empty()
     suppliers = service.get_all()
 
     return {
@@ -184,8 +181,6 @@ def delete_supplier(supplier_id: int, db: Session = Depends(get_db)) -> dict:
 def list_inventory(db: Session = Depends(get_db)) -> dict:
     """List all inventory items."""
     service = InventoryService(db)
-    # Seed if empty (idempotent)
-    service.seed_if_empty()
     items = service.get_all()
 
     return {
@@ -232,7 +227,6 @@ def update_inventory_item(
 def list_low_stock_inventory(db: Session = Depends(get_db)) -> dict:
     """List inventory whose available quantity is below its reorder threshold."""
     service = InventoryService(db)
-    service.seed_if_empty()
     items = service.check_reorder_needed()
     return {
         "count": len(items),
@@ -245,8 +239,6 @@ def list_low_stock_inventory(db: Session = Depends(get_db)) -> dict:
 def list_orders(db: Session = Depends(get_db)) -> dict:
     """List all orders."""
     service = OrderService(db)
-    # Seed if empty (idempotent)
-    service.seed_if_empty()
     orders = service.get_all()
 
     return {
@@ -316,9 +308,6 @@ def analyze_disruption(
     db: Session = Depends(get_db),
 ) -> DisruptionAnalysisResponse:
     """Analyse the impact of a supplier becoming unavailable."""
-    # Guarantee reference data exists even if startup seeding was skipped.
-    seed_all(db)
-
     service = DisruptionAnalysisService(db)
     try:
         analysis = service.analyze(payload.supplier_id)

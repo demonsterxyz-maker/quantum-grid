@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import List, Optional
 
 from sqlalchemy.orm import Session
@@ -36,9 +36,6 @@ class OrderService:
                supplier_id: Optional[int] = None,
                supplier_code: Optional[str] = None) -> Order:
         """Create a new order, optionally assigning a supplying supplier."""
-        if due_date is None:
-            due_date = datetime.now(timezone.utc) + timedelta(days=7)
-
         if supplier_id is None and supplier_code:
             supplier = (
                 self.db.query(Supplier)

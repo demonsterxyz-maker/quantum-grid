@@ -75,7 +75,9 @@ class SupplyChainMonitor:
             .filter(
                 or_(
                     Order.status.is_(None),
-                    func.lower(Order.status).notin_(EXCLUDED_ORDER_STATUSES),
+                    func.lower(func.trim(Order.status)).notin_(
+                        EXCLUDED_ORDER_STATUSES
+                    ),
                 )
             )
             .order_by(Order.id)

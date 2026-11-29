@@ -133,7 +133,7 @@ class ScoreBreakdown(BaseModel):
 
     product_compatibility: float
     capacity: float
-    reliability: float
+    reliability: Optional[float]
     unit_price: Optional[float]
     lead_time: Optional[float]
     weights: Dict[str, float]
@@ -250,6 +250,13 @@ class RecoveryPlan(BaseModel):
         "partially_covered",
         "no_solution",
     ]
+    on_time_coverage_status: Literal[
+        "fully_on_time",
+        "partially_on_time",
+        "no_on_time",
+        "not_applicable",
+        "unknown",
+    ] = "unknown"
     summary: str
     allocations: List[RecoveryAllocation]
     order_allocations: List[OrderRecoveryBreakdown] = Field(

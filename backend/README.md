@@ -29,6 +29,9 @@ This project provides a RESTful API backend for supply-chain management, includi
    ```
 The SQLite database file and its tables are created automatically on first
 startup (or by the test fixture), so no manual initialization step is needed.
+Demo reference data is seeded at application startup. Normal API reads and
+disruption-analysis requests do not seed records or backfill supplier
+assignments.
 
 ## Startup
 
@@ -86,6 +89,13 @@ Orders require a non-empty `product_name` and positive `quantity`. They may
 optionally specify an existing `supplier_id` or `supplier_code` (not both).
 Order creation accepts `urgent`, `high`, `normal`, or `low` priority and
 defaults to `normal`.
+`due_date` is optional; an omitted or explicit `null` value remains unknown and
+does not receive an inferred customer deadline. For this field, timezone-aware
+values are normalized to UTC before persistence, and naive values are
+interpreted as UTC for compatibility. Older SQLite rows whose offsets were
+already discarded cannot have their original instants reconstructed; those
+naive values are read as UTC. This normalization applies only to order due
+dates.
 The lifecycle status can be `pending`, `processing`, `shipped`, `delivered`,
 or `cancelled`; status updates accept `{"status": "..."}`.
 Allowed transitions are `pending` to `processing` or `cancelled`,
@@ -116,8 +126,9 @@ reported as a scope risk rather than silently treated as a complete plan.
 Call `POST /api/v1/agent/analyze` with no request body to run a cycle. The
 response includes affected suppliers, products and orders, investigation
 evidence, risks, pending-review recommendations, estimated costs, and the
-recovery plan. Known open-order quantities are deducted from candidate
-supplier capacity when building recommendations. `GET /api/v1/agent/status`
+recovery plan. Known open-order commitments are shown as context but are not
+deducted from gross declared supplier capacity. This is not guaranteed
+uncommitted availability. `GET /api/v1/agent/status`
 reports `execution_enabled: false`, `permitted_actions: "none"`, and
 `authorization_gate: "disabled"`.
 
@@ -177,7 +188,7 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
       "destination": "New York, NY",
       "priority": "normal",
       "status": "pending",
-      "due_date": "2026-12-05T03:37:32.959977"
+      "due_date": null
     },
     {
       "id": 4,
@@ -186,7 +197,7 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
       "destination": "Chicago, IL",
       "priority": "high",
       "status": "pending",
-      "due_date": "2026-12-05T03:37:32.969968"
+      "due_date": null
     }
   ],
   "affected_products": [
@@ -304,7 +315,7 @@ Delta Freight Systems (SUP-004) can cover the remaining 55.
   "risks_and_warnings": [
     "1 affected order(s) have high or urgent priority.",
     "Inventory shortfall for Battery Cells: demand 100, covered 45, shortage 55.",
-    "Supplier capacity is treated as available capacity; existing supplier commitments are not tracked in this version."
+    "Disruption allocations use gross declared supplier capacity without deducting existing open-order commitments; gross capacity is not guaranteed uncommitted availability."
   ],
   "analysis_timestamp": "2026-11-28T03:37:41.194566Z"
 }
@@ -330,10 +341,18 @@ score = 100 * (
 - For price and lead time, a candidate's score is the best non-negative
   candidate value divided by its value, clamped to `0..1`. If the best value
   is zero, zero-valued candidates score `1` and positive values score `0`.
-- A missing price or lead time remains unknown: its score component is `null`
-  and contributes no points. Scores are not renormalized; `scored_weight` and
-  `missing_components` in `score_breakdown` show how much of the fixed-weight
-  score was actually evaluated.
+- A missing reliability score, price, or lead time remains unknown: its score
+  component is `null` and contributes no points. Scores are not renormalized;
+  `scored_weight` and `missing_components` in `score_breakdown` show how much
+  of the fixed-weight score was actually evaluated. A score with incomplete
+  evidence is not directly equivalent or comparable to a fully evidenced score
+  because missing components contribute zero rather than redistributing their
+  weights.
+
+New supplier records with an omitted reliability score keep it `null`. Existing
+records stored as zero are preserved and treated as an explicit zero because
+the database cannot distinguish a prior defaulted value from a genuinely
+recorded zero.
 
 Per-product rankings normalize price and lead time only against candidates for
 that product. The overall supplier ranking aggregates those normalized
@@ -349,6 +368,14 @@ every allocation has a known price. `cost_estimate_complete` reports whether
 that total is complete. Plan status is one of `no_action_required`,
 `fully_covered_by_inventory`, `fully_covered`, `partially_covered`, or
 `no_solution`.
+
+Supplier `capacity` is treated as gross declared planning capacity by both
+disruption recovery and agent recommendations. A shared ledger prevents the
+recommended allocations in one analysis or plan from exceeding that gross
+amount. Known open-order commitments are visible in agent recommendation
+evidence but are not deducted; external commitments and time-phased capacity
+are not modeled. Gross declared capacity is not guaranteed uncommitted
+availability.
 
 Each recovery plan also includes `order_allocations`, a per-order breakdown of
 requested quantity, inventory coverage, alternative-supplier quantities, and
@@ -374,7 +401,13 @@ Recovery plans distinguish total alternative allocation from
 `on_time_allocated_quantity`, `late_allocated_quantity`, and
 `unknown_feasibility_quantity`. These quantities are additive views of the
 allocated recovery; inventory coverage remains separate and unresolved
-quantities are not counted as on-time recovery.
+quantities are not counted as on-time recovery. The existing `status` describes
+physical quantity coverage: `fully_covered` means inventory and supplier
+allocations cover the shortage, regardless of arrival timing. The additive
+`on_time_coverage_status` reports `fully_on_time`, `partially_on_time`,
+`no_on_time`, or `not_applicable` based only on supplier allocations versus the
+remaining supplier shortage; legacy snapshots without this field default to
+`unknown`. Inventory is not treated as a supplier delivery.
 
 ### Data model additions
 
@@ -389,9 +422,9 @@ assignments for databases created before Phase 2.
 
 ### Current limitations
 
-- The disruption analysis endpoint treats capacity as available capacity.
-  Agent recommendations subtract known open-order quantities, but external
-  commitments and time-phased capacity are not represented.
+- Gross declared capacity does not account for external commitments or
+  time-phased availability; known open-order commitments are informational and
+  are not deducted from recovery recommendations.
 - Product compatibility is matched by product name, not a separate products
   table.
 - Analysis is single-period; it does not model time-phased inventory or

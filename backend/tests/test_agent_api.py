@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.main import app
@@ -224,13 +225,47 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
         assert decision["recommendation"]["action_type"] == "source_shortage"
         recommendation = decision["recommendation"]
         assert recommendation["supplier_id"] == alternative_id
-        assert recommendation["quantity"] == 2
-        assert recommendation["estimated_cost"] == 6.5
+        assert recommendation["quantity"] == 12
+        assert recommendation["estimated_cost"] == 39.0
         assert recommendation["affected_order_ids"] == [order_id]
+        evidence = recommendation["evidence"]
+        assert evidence["capacity_basis"] == "gross_declared_capacity"
+        assert evidence["gross_declared_capacity"] == 12
+        assert evidence["known_open_order_commitments"] == 10
+        assert "not deducted" in evidence["capacity_interpretation"]
+        assert evidence["recommended_allocation"] == 12
+        assert evidence["residual_gross_capacity"] == 0
+        assert evidence["analysis_supplier_id"] == unavailable_id
+        assert evidence["feasibility_analysis_supplier_id"] == unavailable_id
+        assert evidence["feasibility_product_name"] == product
+        assert evidence["feasibility_candidate_supplier_id"] == alternative_id
+        assert evidence["feasibility_affected_order_ids"] == [order_id]
+        assert evidence["feasibility_assessed_quantity"] == 12
+        assert evidence["feasibility_uncovered_quantity"] == 0
+        assert evidence["feasibility_uncovered_reason"] is None
+        assert evidence["unknown_feasibility_quantity"] == 12
+        assert evidence["on_time_allocated_quantity"] == 0
+        assert evidence["late_allocated_quantity"] == 0
+        assert evidence["feasibility_allocations"] == [
+            {
+                "order_id": order_id,
+                "product_name": product,
+                "supplier_id": alternative_id,
+                "quantity": 12,
+                "source_allocation_reference": (
+                    f"analysis_supplier={unavailable_id};"
+                    f"order={order_id};"
+                    f"candidate_supplier={alternative_id}"
+                ),
+                "feasibility_status": "unknown",
+                "estimated_arrival_date": None,
+                "feasibility_reason": "The order due date is missing.",
+            }
+        ]
         assert "ranked" in recommendation["reasoning"]
-        assert any(
+        assert not any(
             item["action_type"] == "escalate_shortage"
-            and item["quantity"] == 10
+            and item["product_name"] == product
             for item in [
                 decision["recommendation"]
                 for decision in report["decisions"]
@@ -249,8 +284,8 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
         assert plan["status"] == "pending_review"
         assert plan["permitted_actions"] == "none"
         assert plan["authorization_gate"] == "disabled"
-        assert plan["estimated_total_cost"] == 6.5
-        assert plan["cost_estimate_complete"] is False
+        assert plan["estimated_total_cost"] == 39.0
+        assert plan["cost_estimate_complete"] is True
 
         report_id = report["id"]
         decision_id = decision["id"]
@@ -283,7 +318,7 @@ def test_analysis_is_read_only_and_persists_report_decision_and_plan(db_session)
         )
         assert client.get(
             f"{AGENT_URL}/decisions/{decision_id}"
-        ).json()["id"] == decision_id
+        ).json()["recommendation"]["evidence"] == evidence
         assert client.get(
             f"{AGENT_URL}/plans/{plan_id}"
         ).json()["report_id"] == report_id
@@ -506,6 +541,289 @@ def test_agent_aggregates_inventory_across_multiple_disruptions(db_session):
             action["action_type"] == "source_shortage"
             for action in product_actions
         )
+    finally:
+        db_session.query(Order).filter(
+            Order.id.in_(order_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(SupplierProduct).filter(
+            SupplierProduct.supplier_id.in_(supplier_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(Supplier).filter(
+            Supplier.id.in_(supplier_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(Inventory).filter(
+            Inventory.product_name == product
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+def test_agent_shares_gross_capacity_across_products_and_orders(db_session):
+    products = ["Agent Shared Capacity Product A", "Agent Shared Capacity Product B"]
+    unavailable = Supplier(
+        supplier_code="SUP-AGENT-SHARED-OFF",
+        name="Shared Capacity Unavailable Supplier",
+        capacity=100,
+        availability_status="inactive",
+    )
+    alternative = Supplier(
+        supplier_code="SUP-AGENT-SHARED-ALT",
+        name="Shared Capacity Alternative Supplier",
+        capacity=7,
+        unit_price=4.0,
+        lead_time=1,
+        availability_status="active",
+    )
+    db_session.add_all([unavailable, alternative])
+    db_session.flush()
+    db_session.add_all(
+        [
+            SupplierProduct(supplier_id=supplier.id, product_name=product)
+            for supplier in (unavailable, alternative)
+            for product in products
+        ]
+    )
+    orders = [
+        Order(
+            product_name=product,
+            quantity=quantity,
+            priority=priority,
+            status="pending",
+            supplier_id=unavailable.id,
+        )
+        for product, quantity, priority in (
+            (products[0], 4, "urgent"),
+            (products[0], 2, "high"),
+            (products[1], 4, "normal"),
+            (products[1], 2, "low"),
+        )
+    ]
+    commitment = Order(
+        product_name=products[0],
+        quantity=3,
+        priority="normal",
+        status="processing",
+        supplier_id=alternative.id,
+    )
+    db_session.add_all([*orders, commitment])
+    db_session.commit()
+    supplier_ids = [unavailable.id, alternative.id]
+    product_names = products
+    order_ids = [order.id for order in orders] + [commitment.id]
+
+    try:
+        response = client.post(f"{AGENT_URL}/analyze")
+        assert response.status_code == 201, response.text
+        report = response.json()
+        source_actions = [
+            decision["recommendation"]
+            for decision in report["decisions"]
+            if decision["recommendation"]["action_type"] == "source_shortage"
+            and decision["recommendation"]["product_name"] in products
+        ]
+        assert {action["product_name"] for action in source_actions} == set(
+            products
+        )
+        assert sum(action["quantity"] for action in source_actions) == 7
+        for action in source_actions:
+            evidence = action["evidence"]
+            assert evidence["gross_declared_capacity"] == 7
+            assert evidence["known_open_order_commitments"] == 3
+            assert "not deducted" in evidence["capacity_interpretation"]
+            assert evidence["capacity_basis"] == "gross_declared_capacity"
+            assert evidence["feasibility_assessed_quantity"] == action[
+                "quantity"
+            ]
+            assert (
+                evidence["feasibility_assessed_quantity"]
+                == evidence["unknown_feasibility_quantity"]
+            )
+        assert sum(action["quantity"] for action in source_actions) <= 7
+        assert report["execution_enabled"] is False
+        assert report["permitted_actions"] == "none"
+    finally:
+        db_session.query(Order).filter(
+            Order.id.in_(order_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(SupplierProduct).filter(
+            SupplierProduct.supplier_id.in_(supplier_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(Supplier).filter(
+            Supplier.id.in_(supplier_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(Inventory).filter(
+            Inventory.product_name.in_(product_names)
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+@pytest.mark.parametrize(
+    (
+        "inventory_quantity",
+        "alternative_capacity",
+        "expected_action_quantities",
+        "expected_evidence_quantities",
+        "expected_uncovered_quantities",
+    ),
+    [
+        (0, 7, (5, 2), (5, 2), (0, 0)),
+        (4, 10, (1, 5), (1, 1), (0, 4)),
+    ],
+)
+def test_agent_scopes_feasibility_to_shared_capacity_actions(
+    db_session,
+    inventory_quantity,
+    alternative_capacity,
+    expected_action_quantities,
+    expected_evidence_quantities,
+    expected_uncovered_quantities,
+):
+    product = (
+        f"Agent Scoped Feasibility Product "
+        f"{inventory_quantity}-{alternative_capacity}"
+    )
+    first = Supplier(
+        supplier_code="SUP-AGENT-SCOPED-1",
+        name="Scoped Feasibility Supplier One",
+        capacity=100,
+        availability_status="inactive",
+    )
+    second = Supplier(
+        supplier_code="SUP-AGENT-SCOPED-2",
+        name="Scoped Feasibility Supplier Two",
+        capacity=100,
+        availability_status="inactive",
+    )
+    alternative = Supplier(
+        supplier_code="SUP-AGENT-SCOPED-ALT",
+        name="Scoped Feasibility Alternative",
+        capacity=alternative_capacity,
+        unit_price=4.0,
+        lead_time=1,
+        availability_status="active",
+    )
+    db_session.add_all([first, second, alternative])
+    db_session.flush()
+    db_session.add_all(
+        [
+            SupplierProduct(supplier_id=supplier.id, product_name=product)
+            for supplier in (first, second, alternative)
+        ]
+    )
+    db_session.add(
+        Inventory(
+            product_name=product,
+            available_quantity=inventory_quantity,
+            reorder_threshold=0,
+        )
+    )
+    first_order = Order(
+        product_name=product,
+        quantity=5,
+        priority="urgent",
+        status="pending",
+        supplier_id=first.id,
+    )
+    second_order = Order(
+        product_name=product,
+        quantity=5,
+        priority="high",
+        status="pending",
+        supplier_id=second.id,
+    )
+    db_session.add_all([first_order, second_order])
+    db_session.commit()
+    supplier_ids = [first.id, second.id, alternative.id]
+    order_ids = [first_order.id, second_order.id]
+    analysis_supplier_by_order = {
+        first_order.id: first.id,
+        second_order.id: second.id,
+    }
+
+    try:
+        response = client.post(f"{AGENT_URL}/analyze")
+        assert response.status_code == 201, response.text
+        report = response.json()
+        assert report["execution_enabled"] is False
+        assert report["permitted_actions"] == "none"
+        assert report["authorization_gate"] == "disabled"
+
+        actions_by_order = {}
+        decision_ids_by_order = {}
+        for decision in report["decisions"]:
+            action = decision["recommendation"]
+            if (
+                action["action_type"] == "source_shortage"
+                and action["product_name"] == product
+            ):
+                order_id = action["affected_order_ids"][0]
+                actions_by_order[order_id] = action
+                decision_ids_by_order[order_id] = decision["id"]
+        assert set(actions_by_order) == set(order_ids)
+
+        expected_by_order = zip(
+            order_ids,
+            expected_action_quantities,
+            expected_evidence_quantities,
+            expected_uncovered_quantities,
+        )
+        for (
+            order_id,
+            expected_action,
+            expected_evidence,
+            expected_uncovered,
+        ) in expected_by_order:
+            action = actions_by_order[order_id]
+            evidence = action["evidence"]
+            assert action["quantity"] == expected_action
+            assert (
+                evidence["feasibility_analysis_supplier_id"]
+                == analysis_supplier_by_order[order_id]
+            )
+            assert evidence["feasibility_product_name"] == product
+            assert (
+                evidence["feasibility_candidate_supplier_id"]
+                == alternative.id
+            )
+            assert evidence["feasibility_affected_order_ids"] == [order_id]
+            assert evidence["feasibility_assessed_quantity"] == expected_evidence
+            assert (
+                evidence["feasibility_uncovered_quantity"]
+                == expected_uncovered
+            )
+            if expected_uncovered:
+                assert evidence["feasibility_uncovered_reason"]
+            else:
+                assert evidence["feasibility_uncovered_reason"] is None
+            assert evidence["feasibility_assessed_quantity"] <= action[
+                "quantity"
+            ]
+            assert (
+                evidence["on_time_allocated_quantity"]
+                + evidence["late_allocated_quantity"]
+                + evidence["unknown_feasibility_quantity"]
+                == evidence["feasibility_assessed_quantity"]
+            )
+            assert sum(
+                allocation["quantity"]
+                for allocation in evidence["feasibility_allocations"]
+            ) == expected_evidence
+            assert all(
+                allocation["order_id"] == order_id
+                and allocation["product_name"] == product
+                and allocation["supplier_id"] == alternative.id
+                for allocation in evidence["feasibility_allocations"]
+            )
+            persisted_decision = client.get(
+                f"{AGENT_URL}/decisions/{decision_ids_by_order[order_id]}"
+            )
+            assert persisted_decision.status_code == 200
+            assert persisted_decision.json()["recommendation"][
+                "evidence"
+            ] == evidence
+
+        assert sum(
+            action["quantity"] for action in actions_by_order.values()
+        ) <= alternative_capacity
     finally:
         db_session.query(Order).filter(
             Order.id.in_(order_ids)

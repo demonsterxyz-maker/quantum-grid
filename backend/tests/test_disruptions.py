@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.main import app
 from backend.app.models import Inventory, Order, Supplier, SupplierProduct
+from backend.app.agents.monitor import SupplyChainMonitor
 from backend.app.services.disruption_service import DisruptionAnalysisService
 
 client = TestClient(app)
@@ -27,7 +28,7 @@ def create_supplier(
     name: str,
     *,
     capacity: int = 1000,
-    reliability_score: int = 90,
+    reliability_score: Optional[int] = 90,
     unit_price: Optional[float] = 10.0,
     lead_time: Optional[int] = 5,
     availability_status: str = "active",
@@ -106,6 +107,14 @@ class TestSeededDisruptions:
         assert data["shortage_quantities"]["Battery Cells"] == 55
         assert data["shortage_quantities"]["Cryogenic Coolers"] == 0
         assert data["recommended_recovery_plan"]["status"] == "fully_covered"
+        assert data["recommended_recovery_plan"][
+            "on_time_coverage_status"
+        ] in {
+            "fully_on_time",
+            "partially_on_time",
+            "no_on_time",
+            "unknown",
+        }
 
     def test_inventory_fully_covers_affected_demand(self):
         response = analyze("SUP-001")
@@ -121,6 +130,10 @@ class TestSeededDisruptions:
         assert (
             data["recommended_recovery_plan"]["status"]
             == "fully_covered_by_inventory"
+        )
+        assert (
+            data["recommended_recovery_plan"]["on_time_coverage_status"]
+            == "not_applicable"
         )
         assert data["recommended_recovery_plan"]["total_estimated_cost"] == 0.0
 
@@ -165,6 +178,7 @@ class TestSeededDisruptions:
 
         plan = data["recommended_recovery_plan"]
         assert plan["status"] == "fully_covered"
+        assert plan["on_time_coverage_status"] == "no_on_time"
         assert plan["uncovered_shortages"] == []
         assert len(plan["allocations"]) == 1
         allocation = plan["allocations"][0]
@@ -486,6 +500,101 @@ def test_missing_price_does_not_produce_zero_cost_recovery(db_session):
         cleanup(
             db_session,
             supplier_ids=[primary.id, alternative.id],
+            product_names=[product],
+        )
+
+
+def test_missing_reliability_is_unknown_in_supplier_scores(db_session):
+    product = "Unknown Reliability Score Product"
+    primary = create_supplier(
+        db_session, "SUP-T28-PRIMARY", "Unknown Reliability Primary"
+    )
+    alternative = create_supplier(
+        db_session,
+        "SUP-T28-ALT",
+        "Unknown Reliability Alternative",
+        reliability_score=None,
+        unit_price=5.0,
+        lead_time=2,
+    )
+    known_zero = create_supplier(
+        db_session,
+        "SUP-T28-KNOWN-ZERO",
+        "Known Zero Reliability Alternative",
+        reliability_score=0,
+        unit_price=5.0,
+        lead_time=2,
+    )
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            SupplierProduct(
+                supplier_id=known_zero.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+            Order(
+                product_name=product,
+                quantity=4,
+                status="pending",
+                supplier_id=primary.id,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    try:
+        response = analyze("SUP-T28-PRIMARY")
+        assert response.status_code == 200
+        data = response.json()
+        candidates = {
+            item["supplier_code"]: item
+            for item in data["alternative_rankings"][0]["candidates"]
+        }
+        assert list(candidates) == [
+            "SUP-T28-KNOWN-ZERO",
+            "SUP-T28-ALT",
+        ]
+        candidate = candidates["SUP-T28-ALT"]
+        assert candidate["reliability_score"] is None
+        assert candidate["score"] == 70.0
+        assert candidate["score_breakdown"]["reliability"] is None
+        assert candidate["score_breakdown"]["scored_weight"] == 0.7
+        assert candidate["score_breakdown"]["missing_components"] == [
+            "reliability"
+        ]
+        assert candidates["SUP-T28-KNOWN-ZERO"]["score"] == 70.0
+        assert candidates["SUP-T28-KNOWN-ZERO"]["score_breakdown"][
+            "reliability"
+        ] == 0.0
+        assert candidates["SUP-T28-KNOWN-ZERO"]["score_breakdown"][
+            "scored_weight"
+        ] == 1.0
+
+        aggregate = next(
+            item
+            for item in data["alternative_suppliers"]
+            if item["supplier_code"] == "SUP-T28-ALT"
+        )
+        assert [
+            item["supplier_code"] for item in data["alternative_suppliers"]
+        ] == ["SUP-T28-KNOWN-ZERO", "SUP-T28-ALT"]
+        assert aggregate["score_breakdown"]["reliability"] is None
+        assert aggregate["score_breakdown"]["scored_weight"] == 0.7
+        assert aggregate["score_breakdown"]["missing_components"] == [
+            "reliability"
+        ]
+    finally:
+        cleanup(
+            db_session,
+            supplier_ids=[primary.id, alternative.id, known_zero.id],
             product_names=[product],
         )
 
@@ -924,6 +1033,7 @@ def test_nonpositive_legacy_order_quantities_are_zeroed_for_recovery(
         response = analyze("SUP-T25-PRIMARY")
         assert response.status_code == 200
         result = response.json()
+        assert result["affected_products"][0]["order_count"] == 1
         coverage = result["inventory_coverage"][0]
         assert coverage["demand_quantity"] == 3
         assert coverage["covered_quantity"] == 1
@@ -965,6 +1075,109 @@ def test_nonpositive_legacy_order_quantities_are_zeroed_for_recovery(
             supplier_ids=[primary.id, alternative.id],
             product_names=[product],
         )
+
+
+def test_only_nonpositive_legacy_orders_do_not_crash_analysis(db_session):
+    product = "Only Invalid Legacy Quantities Product"
+    primary = create_supplier(
+        db_session, "SUP-T26-PRIMARY", "Only Invalid Quantity Primary"
+    )
+    orders = [
+        Order(
+            product_name=product,
+            quantity=0,
+            priority="high",
+            status="pending",
+            supplier_id=primary.id,
+        ),
+        Order(
+            product_name=product,
+            quantity=-5,
+            priority="normal",
+            status="pending",
+            supplier_id=primary.id,
+        ),
+    ]
+    db_session.add_all(orders)
+    db_session.commit()
+
+    try:
+        response = analyze("SUP-T26-PRIMARY")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["affected_products"] == [
+            {
+                "product_name": product,
+                "demand_quantity": 0,
+                "order_count": 0,
+            }
+        ]
+        assert data["inventory_coverage"] == [
+            {
+                "product_name": product,
+                "demand_quantity": 0,
+                "available_quantity": 0,
+                "covered_quantity": 0,
+                "shortage_quantity": 0,
+            }
+        ]
+        plan = data["recommended_recovery_plan"]
+        assert plan["status"] == "no_action_required"
+        assert len(plan["order_allocations"]) == 2
+        assert all(
+            order["quantity"] == 0
+            and order["unresolved_quantity"] == 0
+            and order["alternative_allocations"] == []
+            for order in plan["order_allocations"]
+        )
+    finally:
+        cleanup(db_session, supplier_ids=[primary.id], product_names=[product])
+
+
+def test_status_exclusion_is_case_insensitive_and_consistent_with_monitor(
+    db_session,
+):
+    product = "Legacy Status Normalization Product"
+    primary = create_supplier(
+        db_session, "SUP-T27-PRIMARY", "Legacy Status Primary"
+    )
+    orders = [
+        Order(
+            product_name=product,
+            quantity=1,
+            status=status,
+            supplier_id=primary.id,
+        )
+        for status in ("DELIVERED", "cAnCeLlEd", "  SHIPPED  ", "Processing")
+    ]
+    db_session.add_all(orders)
+    db_session.commit()
+    try:
+        disruption_orders = DisruptionAnalysisService(
+            db_session
+        )._get_affected_orders(primary.id)
+        monitor_orders = [
+            order
+            for order in SupplyChainMonitor(db_session).scan().open_orders
+            if order.product_name == product
+        ]
+        expected = {
+            order.id
+            for order in orders
+            if order.status.strip().lower() not in {"delivered", "cancelled"}
+        }
+        assert {order.id for order in disruption_orders} == expected
+        assert {order.id for order in monitor_orders} == expected
+        response = analyze("SUP-T27-PRIMARY")
+        assert response.status_code == 200
+        result = response.json()
+        assert {item["id"] for item in result["affected_orders"]} == expected
+        assert any(
+            "already shipped" in warning
+            for warning in result["risks_and_warnings"]
+        )
+    finally:
+        cleanup(db_session, supplier_ids=[primary.id], product_names=[product])
 
 
 @pytest.mark.parametrize(
@@ -1129,6 +1342,7 @@ def test_mixed_delivery_feasibility_reconciles_quantities(db_session):
         plan = analysis.recommended_recovery_plan
         details = plan.order_allocations
         assert plan.analysis_timestamp == timestamp
+        assert plan.on_time_coverage_status == "partially_on_time"
 
         feasible_detail = next(
             detail
@@ -1178,6 +1392,14 @@ def test_mixed_delivery_feasibility_reconciles_quantities(db_session):
             + plan.unknown_feasibility_quantity
         )
         assert aggregate_feasibility == allocated_total
+        assert plan.on_time_allocated_quantity == 2
+        assert (
+            plan.on_time_allocated_quantity
+            + plan.late_allocated_quantity
+            + plan.unknown_feasibility_quantity
+            == sum(allocation.quantity for allocation in plan.allocations)
+        )
+
         assert sum(
             detail.inventory_covered_quantity
             + sum(

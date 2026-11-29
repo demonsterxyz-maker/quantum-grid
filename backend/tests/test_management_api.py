@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -231,7 +232,7 @@ def test_supplier_crud_and_delete_preserves_order(db_session):
     db_session.commit()
 
 
-def test_supplier_creation_preserves_missing_price_and_lead_time():
+def test_supplier_creation_preserves_missing_reliability_price_and_lead_time():
     created = client.post(
         "/api/v1/suppliers",
         json={
@@ -242,6 +243,7 @@ def test_supplier_creation_preserves_missing_price_and_lead_time():
     assert created.status_code == 201
     supplier_id = created.json()["id"]
     try:
+        assert created.json()["reliability_score"] is None
         assert created.json()["unit_price"] is None
         assert created.json()["lead_time"] is None
     finally:
@@ -433,6 +435,269 @@ def test_order_create_status_update_and_validation(db_session):
     finally:
         db_session.query(Order).filter(Order.id == order_id).delete()
         db_session.commit()
+
+
+def test_order_creation_keeps_omitted_and_null_due_dates_unknown(db_session):
+    created_order_ids = []
+    requests = [
+        {
+            "product_name": "Omitted Deadline API Order",
+            "quantity": 1,
+        },
+        {
+            "product_name": "Null Deadline API Order",
+            "quantity": 1,
+            "due_date": None,
+        },
+    ]
+
+    try:
+        for request in requests:
+            response = client.post("/api/v1/orders", json=request)
+            assert response.status_code == 201
+            assert response.json()["due_date"] is None
+            created_order_ids.append(response.json()["id"])
+
+        db_session.expire_all()
+        orders = (
+            db_session.query(Order)
+            .filter(Order.id.in_(created_order_ids))
+            .all()
+        )
+        assert len(orders) == 2
+        assert all(order.due_date is None for order in orders)
+    finally:
+        db_session.query(Order).filter(
+            Order.id.in_(created_order_ids)
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+def test_non_utc_due_date_round_trips_and_drives_feasibility(db_session):
+    from backend.app.services.disruption_service import (
+        DisruptionAnalysisService,
+    )
+
+    product = "UTC Deadline Persistence Product"
+    primary = Supplier(
+        supplier_code="SUP-UTC-DEADLINE-PRIMARY",
+        name="UTC Deadline Primary",
+        capacity=100,
+        availability_status="inactive",
+    )
+    alternative = Supplier(
+        supplier_code="SUP-UTC-DEADLINE-ALT",
+        name="UTC Deadline Alternative",
+        capacity=10,
+        unit_price=2.0,
+        lead_time=1,
+        availability_status="active",
+    )
+    db_session.add_all([primary, alternative])
+    db_session.flush()
+    db_session.add_all(
+        [
+            SupplierProduct(
+                supplier_id=alternative.id,
+                product_name=product,
+            ),
+            Inventory(
+                product_name=product,
+                available_quantity=0,
+                reorder_threshold=0,
+            ),
+        ]
+    )
+    db_session.commit()
+    primary_id = primary.id
+    alternative_id = alternative.id
+    order_id = None
+
+    try:
+        created = client.post(
+            "/api/v1/orders",
+            json={
+                "product_name": product,
+                "quantity": 2,
+                "supplier_id": primary_id,
+                "due_date": "2026-01-03T12:00:00+05:30",
+            },
+        )
+        assert created.status_code == 201, created.text
+        order_id = created.json()["id"]
+
+        db_session.expire_all()
+        persisted_order = (
+            db_session.query(Order).filter(Order.id == order_id).one()
+        )
+        assert persisted_order.due_date == datetime(
+            2026, 1, 3, 6, 30, tzinfo=timezone.utc
+        )
+
+        result = DisruptionAnalysisService(db_session).analyze(
+            "SUP-UTC-DEADLINE-PRIMARY",
+            analysis_timestamp=datetime(
+                2026, 1, 1, 12, 0, tzinfo=timezone.utc
+            ),
+        )
+        order_plan = next(
+            item
+            for item in result.recommended_recovery_plan.order_allocations
+            if item.order_id == order_id
+        )
+        allocation = order_plan.alternative_allocations[0]
+        assert allocation.feasibility_status == "feasible"
+        assert allocation.estimated_arrival_date == datetime(
+            2026, 1, 2, 12, 0, tzinfo=timezone.utc
+        )
+        assert order_plan.due_date == datetime(
+            2026, 1, 3, 6, 30, tzinfo=timezone.utc
+        )
+    finally:
+        if order_id is not None:
+            db_session.query(Order).filter(Order.id == order_id).delete(
+                synchronize_session=False
+            )
+        db_session.query(SupplierProduct).filter(
+            SupplierProduct.supplier_id.in_([primary_id, alternative_id])
+        ).delete(synchronize_session=False)
+        db_session.query(Supplier).filter(
+            Supplier.id.in_([primary_id, alternative_id])
+        ).delete(synchronize_session=False)
+        db_session.query(Inventory).filter(
+            Inventory.product_name == product
+        ).delete(synchronize_session=False)
+        db_session.commit()
+
+
+def test_naive_due_date_is_persisted_as_utc(db_session):
+    created = client.post(
+        "/api/v1/orders",
+        json={
+            "product_name": "Naive UTC Compatibility Order",
+            "quantity": 1,
+            "due_date": "2026-01-03T12:00:00",
+        },
+    )
+    assert created.status_code == 201, created.text
+    order_id = created.json()["id"]
+
+    try:
+        db_session.expire_all()
+        persisted_order = (
+            db_session.query(Order).filter(Order.id == order_id).one()
+        )
+        assert persisted_order.due_date == datetime(
+            2026, 1, 3, 12, 0, tzinfo=timezone.utc
+        )
+    finally:
+        db_session.query(Order).filter(Order.id == order_id).delete(
+            synchronize_session=False
+        )
+        db_session.commit()
+
+
+def test_empty_and_partial_requests_do_not_seed_or_backfill_records():
+    from sqlalchemy.pool import StaticPool
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.app.database.config import init_db
+    from backend.app.dependencies import get_db
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(engine)
+    isolated_session = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    def override_get_db():
+        db = isolated_session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+
+    def counts():
+        with isolated_session() as db:
+            return (
+                db.query(Supplier).count(),
+                db.query(SupplierProduct).count(),
+                db.query(Inventory).count(),
+                db.query(Order).count(),
+                db.query(DisruptionAnalysisRecord).count(),
+            )
+
+    try:
+        for path in (
+            "/api/v1/suppliers",
+            "/api/v1/inventory",
+            "/api/v1/inventory/low-stock",
+            "/api/v1/orders",
+            "/api/v1/disruptions/history",
+        ):
+            response = client.get(path)
+            assert response.status_code == 200
+            if path.endswith("/history"):
+                assert response.json() == []
+            else:
+                assert response.json()["count"] == 0
+
+        missing_analysis = client.post(
+            "/api/v1/disruptions/analyze",
+            json={"supplier_id": "MISSING-SUPPLIER"},
+        )
+        assert missing_analysis.status_code == 404
+        assert counts() == (0, 0, 0, 0, 0)
+
+        with isolated_session() as db:
+            supplier = Supplier(
+                supplier_code="SUP-PARTIAL-DB",
+                name="Partial Database Supplier",
+                capacity=20,
+            )
+            order = Order(
+                product_name="Unassigned Partial Database Order",
+                quantity=3,
+                status="pending",
+                supplier_id=None,
+            )
+            db.add_all([supplier, order])
+            db.commit()
+            supplier_id = supplier.id
+            order_id = order.id
+
+        partial_analysis = client.post(
+            "/api/v1/disruptions/analyze",
+            json={"supplier_id": "SUP-PARTIAL-DB"},
+        )
+        assert partial_analysis.status_code == 200
+        assert partial_analysis.json()["affected_orders"] == []
+        assert counts() == (1, 0, 0, 1, 1)
+
+        with isolated_session() as db:
+            partial_order = db.query(Order).filter(Order.id == order_id).one()
+            partial_supplier = (
+                db.query(Supplier)
+                .filter(Supplier.id == supplier_id)
+                .one()
+            )
+            assert partial_order.supplier_id is None
+            assert partial_supplier.id == supplier_id
+    finally:
+        if previous_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous_override
+        engine.dispose()
 
 
 @pytest.mark.parametrize("priority", ["urgent", "high", "normal", "low"])
@@ -659,6 +924,7 @@ def test_legacy_disruption_history_without_feasibility_fields(db_session):
     plan.pop("on_time_allocated_quantity", None)
     plan.pop("late_allocated_quantity", None)
     plan.pop("unknown_feasibility_quantity", None)
+    plan.pop("on_time_coverage_status", None)
     for allocation in plan.get("allocations", []):
         allocation.pop("on_time_allocated_quantity", None)
         allocation.pop("late_allocated_quantity", None)
@@ -682,6 +948,7 @@ def test_legacy_disruption_history_without_feasibility_fields(db_session):
         assert plan["on_time_allocated_quantity"] == 0
         assert plan["late_allocated_quantity"] == 0
         assert plan["unknown_feasibility_quantity"] == 0
+        assert plan["on_time_coverage_status"] == "unknown"
         for allocation in plan["allocations"]:
             assert allocation["on_time_allocated_quantity"] == 0
             assert allocation["late_allocated_quantity"] == 0

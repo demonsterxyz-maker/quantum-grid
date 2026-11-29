@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import SQLAlchemyError
 
+import backend.app.main as main_module
 from backend.app.main import app
 
 client = TestClient(app)
@@ -33,6 +34,36 @@ class TestHealth:
         assert data["status"] == "healthy"
         assert "backend" in data
         assert "database" in data
+        assert "database_url" not in data
+
+    def test_health_does_not_disclose_configured_database_url(self, monkeypatch):
+        monkeypatch.setenv(
+            "DATABASE_URL",
+            "postgresql://private-user:private-secret@example.invalid/private-db",
+        )
+        response = client.get("/health")
+
+        assert response.status_code == 200
+        assert "database_url" not in response.json()
+        assert "private-secret" not in response.text
+
+    def test_health_sanitizes_database_errors(self, monkeypatch):
+        secret = "postgresql://private-user:private-secret@db.invalid/private-db"
+
+        class FailingEngine:
+            def connect(self):
+                raise SQLAlchemyError(secret)
+
+        monkeypatch.setattr(main_module, "get_engine", lambda: FailingEngine())
+        response = client.get("/health")
+
+        assert response.status_code == 500
+        assert response.json() == {
+            "status": "unhealthy",
+            "database": "unavailable",
+        }
+        assert secret not in response.text
+        assert "private-secret" not in response.text
 
 
 class TestSuppliers:
@@ -51,9 +82,8 @@ class TestSuppliers:
         assert "name" in supplier
         assert "availability_status" in supplier
 
-    def test_suppliers_idempotent_on_restart(self):
-        """Seeding should not duplicate records on restarts."""
-        # Call twice and verify count remains the same
+    def test_repeated_supplier_reads_are_stable(self):
+        """Repeated reads should return a stable supplier count."""
         response1 = client.get("/api/v1/suppliers")
         count1 = response1.json()["count"]
 
@@ -79,8 +109,8 @@ class TestInventory:
         assert "product_name" in item
         assert "available_quantity" in item
 
-    def test_inventory_idempotent_on_restart(self):
-        """Seeding should not duplicate records on restarts."""
+    def test_repeated_inventory_reads_are_stable(self):
+        """Repeated reads should return a stable inventory count."""
         response1 = client.get("/api/v1/inventory")
         count1 = response1.json()["count"]
 
@@ -107,8 +137,8 @@ class TestOrders:
         assert "quantity" in order
         assert "status" in order
 
-    def test_orders_idempotent_on_restart(self):
-        """Seeding should not duplicate records on restarts."""
+    def test_repeated_order_reads_are_stable(self):
+        """Repeated reads should return a stable order count."""
         response1 = client.get("/api/v1/orders")
         count1 = response1.json()["count"]
 

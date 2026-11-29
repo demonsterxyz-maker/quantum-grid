@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Optional
+
 from sqlalchemy import (
     Column,
     DateTime,
@@ -13,9 +16,41 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import relationship
+from sqlalchemy.types import TypeDecorator
 
 from .database.config import Base
+
+
+class UTCDateTime(TypeDecorator):
+    """Persist deadlines in UTC; naive values are interpreted as UTC."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(
+        self, value: Optional[datetime], dialect: Dialect
+    ) -> Optional[datetime]:
+        if value is None:
+            return None
+        normalized = (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+        if dialect.name == "sqlite":
+            return normalized.replace(tzinfo=None)
+        return normalized
+
+    def process_result_value(
+        self, value: Optional[datetime], dialect: Dialect
+    ) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 class Supplier(Base):
@@ -27,7 +62,7 @@ class Supplier(Base):
     supplier_code = Column(String, unique=True, index=True, nullable=True)
     name = Column(String, nullable=False, index=True)
     location = Column(String, nullable=True)
-    reliability_score = Column(Integer, nullable=True, default=0)
+    reliability_score = Column(Integer, nullable=True)
     capacity = Column(Integer, nullable=True, default=0)
     unit_price = Column(Float, nullable=True, default=0.0)
     lead_time = Column(Integer, nullable=True, default=0)
@@ -104,7 +139,7 @@ class Order(Base):
     quantity = Column(Integer, nullable=False)
     destination = Column(String, nullable=True)
     priority = Column(String, nullable=True, default="normal")
-    due_date = Column(DateTime(timezone=True), nullable=True)
+    due_date = Column(UTCDateTime(), nullable=True)
     status = Column(String, nullable=True, default="pending")
     supplier_id = Column(
         Integer,

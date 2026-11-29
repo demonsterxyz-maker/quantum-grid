@@ -80,8 +80,9 @@ class SupplyChainAgentEngine:
                 ),
                 (
                     "Recommendations reuse the existing deterministic "
-                    "supplier ranking, with known open-order capacity "
-                    "commitments deducted where possible."
+                    "supplier ranking and gross declared capacity; known "
+                    "open-order commitments are shown separately and are not "
+                    "deducted."
                 ),
                 (
                     "All recommendations await human review. Execution and "
