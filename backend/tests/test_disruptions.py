@@ -6,14 +6,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 import pytest
-from fastapi.testclient import TestClient
 
 from backend.app.main import app
 from backend.app.models import Inventory, Order, Supplier, SupplierProduct
 from backend.app.agents.monitor import SupplyChainMonitor
 from backend.app.services.disruption_service import DisruptionAnalysisService
+from backend.tests.conftest import make_authenticated_test_client
 
-client = TestClient(app)
+client = make_authenticated_test_client(app)
 ANALYZE_URL = "/api/v1/disruptions/analyze"
 
 

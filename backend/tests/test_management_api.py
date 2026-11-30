@@ -6,7 +6,6 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -19,8 +18,9 @@ from backend.app.models import (
     Supplier,
     SupplierProduct,
 )
+from backend.tests.conftest import make_authenticated_test_client
 
-client = TestClient(app)
+client = make_authenticated_test_client(app)
 
 
 def test_database_initialization_preserves_legacy_sqlite_records():

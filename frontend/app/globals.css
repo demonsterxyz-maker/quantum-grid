@@ -1,0 +1,144 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-panel: var(--panel);
+  --color-panel-raised: var(--panel-raised);
+  --color-hairline: var(--hairline);
+  --color-subtle: var(--subtle);
+  --color-cyan: var(--cyan);
+  --color-electric: var(--electric);
+  --color-warning: var(--warning);
+  --color-critical: var(--critical);
+  --color-success: var(--success);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+}
+
+:root {
+  color-scheme: dark;
+  --background: #080d18;
+  --foreground: #e6edf7;
+  --card: #101b2d;
+  --card-foreground: #e6edf7;
+  --popover: #101b2d;
+  --popover-foreground: #e6edf7;
+  --primary: #22d3ee;
+  --primary-foreground: #04121a;
+  --secondary: #16233a;
+  --secondary-foreground: #e6edf7;
+  --muted: #16233a;
+  --muted-foreground: #8494ae;
+  --accent: #16233a;
+  --accent-foreground: #e6edf7;
+  --destructive: #f43f5e;
+  --border: #1b2a42;
+  --input: #1b2a42;
+  --ring: #22d3ee;
+  --radius: 0.5rem;
+
+  --panel: #101b2d;
+  --panel-raised: #142238;
+  --hairline: #1b2a42;
+  --subtle: #5b6b86;
+  --cyan: #22d3ee;
+  --electric: #3b82f6;
+  --warning: #f5a524;
+  --critical: #f43f5e;
+  --success: #34d399;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply bg-background;
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+    font-feature-settings: 'ss01', 'cv11';
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--cyan) 30%, transparent);
+  }
+}
+
+@utility panel {
+  background-color: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 0.625rem;
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.025),
+    0 1px 2px 0 rgb(0 0 0 / 0.4),
+    0 12px 32px -16px rgb(0 0 0 / 0.6);
+}
+
+@utility grid-backdrop {
+  background-image:
+    linear-gradient(to right, rgb(34 211 238 / 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(34 211 238 / 0.05) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+@keyframes flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.animate-flow {
+  animation: flow 1.6s linear infinite;
+}
+
+.animate-pulse-ring {
+  animation: pulse-ring 2s ease-out infinite;
+  transform-origin: center;
+  transform-box: fill-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-flow,
+  .animate-pulse-ring {
+    animation: none;
+  }
+}

@@ -12,32 +12,67 @@ This project provides a RESTful API backend for supply-chain management, includi
 
 ## Installation
 
-1. Clone the repository and navigate to the project directory
+1. Clone the repository and open PowerShell in the project root (the directory
+   containing `backend/` and `frontend/`).
 2. Create and activate a virtual environment:
-   ```bash
+   ```powershell
    python -m venv .venv
-   . .venv/Scripts/activate
+   .venv\Scripts\Activate.ps1
    ```
-3. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
+3. Install backend dependencies:
+   ```powershell
+   python -m pip install -r backend\requirements.txt
    ```
-4. Copy the environment file and configure:
-   ```bash
-   copy .env.example .env
-   # Edit .env as needed
+4. Create the backend environment file:
+   ```powershell
+   Copy-Item backend\.env.example backend\.env
    ```
+Set `API_ACCESS_TOKEN` to a cryptographically random value. Use the same
+value in `backend/.env` and `frontend/.env.local`; the frontend uses it only
+on the server to establish a short-lived, HTTP-only access session and
+forward authenticated API requests. Do not commit either local environment
+file. To create a token locally, run:
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+For frontend development, create the environment file:
+```powershell
+Copy-Item frontend\.env.example frontend\.env.local
+```
+Set `API_ACCESS_TOKEN` to the same value as the backend, and set
+`BACKEND_API_URL` to the backend origin. The local default is
+`http://127.0.0.1:8000`.
+
+Install and start the frontend from its directory:
+```powershell
+Set-Location frontend
+pnpm install --frozen-lockfile
+pnpm dev
+```
+The frontend is served at `http://localhost:3000`.
+
 The SQLite database file and its tables are created automatically on first
 startup (or by the test fixture), so no manual initialization step is needed.
-Demo reference data is seeded at application startup. Normal API reads and
-disruption-analysis requests do not seed records or backfill supplier
-assignments.
+With the example configuration, the database is stored at
+`backend/data/quantum_grid.db` when running from the project root. If
+`DATABASE_URL` is unset, the application uses the same path resolved from the
+backend source directory. Startup creates missing tables and seeds reference
+data in empty tables. It does not erase existing records, but it may add
+missing supplier-product mappings or backfill legacy supplier codes and
+unassigned order supplier IDs. API reads and disruption-analysis requests do
+not perform this startup seeding or backfill.
+
+All `/api/v1` business and agent routes require a bearer token. The frontend
+sign-in keeps the shared token in an HTTP-only, same-site cookie and the
+server-side API proxy forwards it to FastAPI. Only the root and health
+endpoints remain public.
 
 ## Startup
 
 Run from the project root (the directory containing `backend/`):
-```bash
-uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 The API will be available at `http://127.0.0.1:8000` (interactive docs at `/docs`).

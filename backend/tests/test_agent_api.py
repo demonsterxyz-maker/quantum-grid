@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi.testclient import TestClient
 
 from backend.app.main import app
 from backend.app.models import Inventory, Order, Supplier, SupplierProduct
+from backend.tests.conftest import make_authenticated_test_client
 
-client = TestClient(app)
+client = make_authenticated_test_client(app)
 AGENT_URL = "/api/v1/agent"
 
 
@@ -45,7 +45,7 @@ def isolated_plan_api():
     previous_override = app.dependency_overrides.get(get_db)
     app.dependency_overrides[get_db] = override_get_db
     try:
-        yield TestClient(app), session_factory
+        yield make_authenticated_test_client(app), session_factory
     finally:
         if previous_override is None:
             app.dependency_overrides.pop(get_db, None)

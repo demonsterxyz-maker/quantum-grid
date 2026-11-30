@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from ..dependencies import get_db
+from ..dependencies import get_db, require_api_access_token
 from .engine import SupplyChainAgentEngine
 from .persistence import AgentPersistence
 from .schemas import (
@@ -19,7 +19,11 @@ from .schemas import (
     AgentStatusResponse,
 )
 
-router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
+router = APIRouter(
+    prefix="/api/v1/agent",
+    tags=["agent"],
+    dependencies=[Depends(require_api_access_token)],
+)
 
 
 @router.get("/status", response_model=AgentStatusResponse)

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 import backend.app.main as main_module
 from backend.app.main import app
+from backend.tests.conftest import make_authenticated_test_client
 
-client = TestClient(app)
+client = make_authenticated_test_client(app)
 
 
 class TestRoot:

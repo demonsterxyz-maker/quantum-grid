@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from .agents.router import router as agent_router
 from .database.config import get_engine, get_session_local, init_db
-from .dependencies import get_db
+from .dependencies import get_db, require_api_access_token
 from .models import Inventory, Order, Supplier  # noqa: F401  # register models
 from .schemas import (
     DisruptionAnalysisResponse,
@@ -94,7 +94,10 @@ def health_check() -> dict:
 
 
 # Suppliers endpoints
-@app.get("/api/v1/suppliers")
+@app.get(
+    "/api/v1/suppliers",
+    dependencies=[Depends(require_api_access_token)],
+)
 def list_suppliers(db: Session = Depends(get_db)) -> dict:
     """List all suppliers."""
     service = SupplierService(db)
@@ -122,7 +125,11 @@ def list_suppliers(db: Session = Depends(get_db)) -> dict:
     }
 
 
-@app.post("/api/v1/suppliers", status_code=201)
+@app.post(
+    "/api/v1/suppliers",
+    status_code=201,
+    dependencies=[Depends(require_api_access_token)],
+)
 def create_supplier(
     payload: SupplierCreate, db: Session = Depends(get_db)
 ) -> dict:
@@ -137,7 +144,10 @@ def create_supplier(
     return _supplier_data(supplier)
 
 
-@app.get("/api/v1/suppliers/{supplier_id}")
+@app.get(
+    "/api/v1/suppliers/{supplier_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
 def get_supplier(supplier_id: int, db: Session = Depends(get_db)) -> dict:
     """Return one supplier."""
     supplier = SupplierService(db).get_by_id(supplier_id)
@@ -146,7 +156,10 @@ def get_supplier(supplier_id: int, db: Session = Depends(get_db)) -> dict:
     return _supplier_data(supplier)
 
 
-@app.patch("/api/v1/suppliers/{supplier_id}")
+@app.patch(
+    "/api/v1/suppliers/{supplier_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
 def update_supplier(
     supplier_id: int,
     payload: SupplierUpdate,
@@ -168,7 +181,10 @@ def update_supplier(
     return _supplier_data(supplier)
 
 
-@app.delete("/api/v1/suppliers/{supplier_id}")
+@app.delete(
+    "/api/v1/suppliers/{supplier_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
 def delete_supplier(supplier_id: int, db: Session = Depends(get_db)) -> dict:
     """Delete a supplier without deleting its orders."""
     if not SupplierService(db).delete(supplier_id):
@@ -177,7 +193,10 @@ def delete_supplier(supplier_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 # Inventory endpoints
-@app.get("/api/v1/inventory")
+@app.get(
+    "/api/v1/inventory",
+    dependencies=[Depends(require_api_access_token)],
+)
 def list_inventory(db: Session = Depends(get_db)) -> dict:
     """List all inventory items."""
     service = InventoryService(db)
@@ -189,7 +208,11 @@ def list_inventory(db: Session = Depends(get_db)) -> dict:
     }
 
 
-@app.post("/api/v1/inventory", status_code=201)
+@app.post(
+    "/api/v1/inventory",
+    status_code=201,
+    dependencies=[Depends(require_api_access_token)],
+)
 def create_inventory_item(
     payload: InventoryCreate, db: Session = Depends(get_db)
 ) -> dict:
@@ -198,7 +221,10 @@ def create_inventory_item(
     return _inventory_data(item)
 
 
-@app.patch("/api/v1/inventory/{inventory_id}")
+@app.patch(
+    "/api/v1/inventory/{inventory_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
 def update_inventory_item(
     inventory_id: int,
     payload: InventoryUpdate,
@@ -223,7 +249,10 @@ def update_inventory_item(
     return _inventory_data(item)
 
 
-@app.get("/api/v1/inventory/low-stock")
+@app.get(
+    "/api/v1/inventory/low-stock",
+    dependencies=[Depends(require_api_access_token)],
+)
 def list_low_stock_inventory(db: Session = Depends(get_db)) -> dict:
     """List inventory whose available quantity is below its reorder threshold."""
     service = InventoryService(db)
@@ -235,7 +264,10 @@ def list_low_stock_inventory(db: Session = Depends(get_db)) -> dict:
 
 
 # Orders endpoints
-@app.get("/api/v1/orders")
+@app.get(
+    "/api/v1/orders",
+    dependencies=[Depends(require_api_access_token)],
+)
 def list_orders(db: Session = Depends(get_db)) -> dict:
     """List all orders."""
     service = OrderService(db)
@@ -247,7 +279,11 @@ def list_orders(db: Session = Depends(get_db)) -> dict:
     }
 
 
-@app.post("/api/v1/orders", status_code=201)
+@app.post(
+    "/api/v1/orders",
+    status_code=201,
+    dependencies=[Depends(require_api_access_token)],
+)
 def create_order(payload: OrderCreate, db: Session = Depends(get_db)) -> dict:
     """Create an order, optionally assigning an existing supplier."""
     if payload.supplier_id is not None and payload.supplier_code is not None:
@@ -272,7 +308,10 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)) -> dict:
     return _order_data(order)
 
 
-@app.get("/api/v1/orders/{order_id}")
+@app.get(
+    "/api/v1/orders/{order_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
 def get_order(order_id: int, db: Session = Depends(get_db)) -> dict:
     """Return one order."""
     order = OrderService(db).get_by_id(order_id)
@@ -281,8 +320,14 @@ def get_order(order_id: int, db: Session = Depends(get_db)) -> dict:
     return _order_data(order)
 
 
-@app.patch("/api/v1/orders/{order_id}")
-@app.patch("/api/v1/orders/{order_id}/status")
+@app.patch(
+    "/api/v1/orders/{order_id}",
+    dependencies=[Depends(require_api_access_token)],
+)
+@app.patch(
+    "/api/v1/orders/{order_id}/status",
+    dependencies=[Depends(require_api_access_token)],
+)
 def update_order_status(
     order_id: int,
     payload: OrderStatusUpdate,
@@ -302,6 +347,7 @@ def update_order_status(
 @app.post(
     "/api/v1/disruptions/analyze",
     response_model=DisruptionAnalysisResponse,
+    dependencies=[Depends(require_api_access_token)],
 )
 def analyze_disruption(
     payload: DisruptionAnalyzeRequest,
@@ -320,6 +366,7 @@ def analyze_disruption(
 @app.get(
     "/api/v1/disruptions/history",
     response_model=list[DisruptionHistoryItem],
+    dependencies=[Depends(require_api_access_token)],
 )
 def list_disruption_history(
     limit: int = Query(default=100, ge=1, le=500),
@@ -336,6 +383,7 @@ def list_disruption_history(
 @app.get(
     "/api/v1/disruptions/history/{record_id}",
     response_model=DisruptionHistoryItem,
+    dependencies=[Depends(require_api_access_token)],
 )
 def get_disruption_history(
     record_id: int, db: Session = Depends(get_db)
